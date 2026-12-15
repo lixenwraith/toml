@@ -1,6 +1,7 @@
 package toml
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -227,9 +228,16 @@ func (l *Lexer) byteAt(i int) byte {
 	return 0
 }
 
+// bom is the byte order mark some editors open a UTF-8 file with
+var bom = []byte("\xef\xbb\xbf")
+
 // skipWhitespace takes a CR only as part of CRLF: a lone one would let a
-// terminal hide what precedes it on the line, so it lexes as an error.
+// terminal hide what precedes it on the line, so it lexes as an error. A byte
+// order mark that opens the input is no part of it.
 func (l *Lexer) skipWhitespace() {
+	if l.pos == 0 && bytes.HasPrefix(l.input, bom) {
+		l.pos = len(bom)
+	}
 	i := l.pos
 	for i < len(l.input) {
 		if c := l.input[i]; c == ' ' || c == '\t' || c == '\r' && l.byteAt(i+1) == '\n' {
