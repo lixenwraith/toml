@@ -69,7 +69,8 @@ quotes, backslashes, Unicode escapes) decode symmetrically; the TOML 1.1 `\e`
 and `\xHH` decode too. The encoder escapes the runes that can hide text, as
 `Format` does (below). Invalid UTF-8 and unescaped control characters in
 strings are rejected, as are control characters other than tab in comments and
-a carriage return outside CRLF. Encoding and typed decoding
+a carriage return outside CRLF. A byte order mark that opens the input is read
+past, and a `Document` leaves it out. Encoding and typed decoding
 have recursion bounds (1000 levels), so cyclic traversals fail instead of
 overflowing the stack. Parsing bounds individual value nesting and dotted paths;
 combining paths can still produce trees that exceed the encoder's bound. A
@@ -102,7 +103,9 @@ data = doc.Bytes()
 what it changes, a statement or the part of a value that reads otherwise, with
 the comments that are theirs, so blank lines, order, every other comment and the
 spelling of every other value stay as written; the result is parsed again, and
-an edit it would not parse after is refused with the document unchanged.
+an edit it would not parse after is refused with the document unchanged. An edit
+that changes the document writes LF line ends throughout: CRLF ends, all or
+some, are gone once one does.
 
 A group of comment lines belongs to whichever side fewer blank lines part it
 from, the side below on a tie: the statement right under it, or the run of
@@ -144,13 +147,14 @@ split at the widest gap.
     value that is no table over a table under headers, or no array of tables
     over an array of them.
   - Tables under headers are set a statement at a time, a parse each.
-- `Delete` removes the key and every key under it: each statement setting one and
-  each header naming one, in every table of an array of tables, each with its
-  comments. A run of statements going whole takes the comments that belong to
+- `Delete` removes each key given and every key under it: each statement setting
+  one and each header naming one, in every table of an array of tables, each with
+  its comments. A run of statements going whole takes the comments that belong to
   it and one blank run beside it. A key inside an inline table goes from it,
   and from every table of an array it is reached through: `items.odd` from each
   table of `items = [{ id = 1, odd = 1 }, { id = 2 }]`. It reports whether it
-  removed anything.
+  removed anything. Any number of keys is one edit: the document is parsed once
+  for them, and once more where a key went from an inline value.
 - `Comments` gives what `Delete` takes from above each `[[key]]` header of an
   array of tables, one element a header in the document's order, so element i
   is table i of the array in `Tree`: the comment lines that are that table's
@@ -448,7 +452,8 @@ each value the set's macros hold, and passing that is an error.
 - Datetime syntax is unsupported. Use quoted strings and parse them in the
   application; this package does not handle `time.Time` or custom marshal hooks.
 - Literal strings and multiline strings, digit separators, and `inf`/`nan` are
-  unsupported.
+  unsupported. A string is written in double quotes, a backslash in it as `\\`:
+  `"C:\\dir"`, or `"C:/dir"`.
 - Decimal integer keys (including quoted keys, optional signs and values beyond
   int64) are forbidden. This restriction also applies to the encoder.
 - String escapes invalid in every TOML version are preserved verbatim as a

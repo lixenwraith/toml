@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const settingsDoc = `# mine
@@ -487,6 +488,93 @@ func TestSetKeepsWhatReadsTheSame(t *testing.T) {
 	}
 }
 
+// TestDeleteTakesManyKeysInOneEdit: the keys given go together, statements, headers
+// and keys inside inline values alike, and the document is parsed for the edit, not
+// for each key: every key of a large table goes sooner than a tenth of them one by one.
+func TestDeleteTakesManyKeysInOneEdit(t *testing.T) {
+	d, err := ParseDocument([]byte("a = 1\n# b's\nb = 2\nm = { x = 1, y = 2, z = { w = 3 } }\nl = [{ odd = 1, id = 1 }, { id = 2 }]\n\n[t]\nk = 1\n\n[u]\nv = 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := d.Delete(Key{"b"}, Key{"m", "x"}, Key{"m", "z", "w"}, Key{"l", "odd"}, Key{"t"}, Key{"none"})
+	if want := "a = 1\nm = { y = 2, z = {} }\nl = [{ id = 1 }, { id = 2 }]\n\n[u]\nv = 2\n"; !ok || err != nil || string(d.Bytes()) != want {
+		t.Fatalf("deleted %t, %v:\n%s\nwant:\n%s", ok, err, d.Bytes(), want)
+	}
+	if ok, err := d.Delete(Key{"none"}, Key{"m", "none"}); ok || err != nil {
+		t.Fatalf("keys the document lacks: deleted %t, %v", ok, err)
+	}
+	const n = 1000
+	var doc strings.Builder
+	keys := make([]Key, n)
+	for i := range keys {
+		keys[i] = Key{fmt.Sprintf("k%d", i)}
+		fmt.Fprintf(&doc, "k%d = %d\n", i, i)
+	}
+	took := func(edit func(d *Document)) time.Duration {
+		d, _ := ParseDocument([]byte(doc.String()))
+		start := time.Now()
+		edit(d)
+		if len(d.Tree()) > n-n/10 {
+			t.Fatalf("%d keys left", len(d.Tree()))
+		}
+		return time.Since(start)
+	}
+	together := took(func(d *Document) { d.Delete(keys...) })
+	apart := took(func(d *Document) {
+		for _, k := range keys[:n/10] {
+			d.Delete(k)
+		}
+	})
+	if together > apart {
+		t.Errorf("%d keys together took %v, %d of them one by one %v", n, together, n/10, apart)
+	}
+}
+
+// TestAByteOrderMarkIsReadPast: a mark that opens the input is no part of it, for a
+// parse and a format alike, and a Document leaves it out; one further in is refused.
+func TestAByteOrderMarkIsReadPast(t *testing.T) {
+	marked := append(slices.Clone(bom), "a = 1 # one\n"...)
+	if tree, err := NewParser(marked).Parse(); err != nil || tree["a"] != int64(1) {
+		t.Fatalf("parsed %v, %v", tree, err)
+	}
+	if out, err := Format(marked); err != nil || string(out) != "a = 1 # one\n" {
+		t.Errorf("formatted %q, %v", out, err)
+	}
+	d, err := ParseDocument(marked)
+	if err != nil || string(d.Bytes()) != "a = 1 # one\n" {
+		t.Fatalf("a document of it holds %q, %v", d.Bytes(), err)
+	}
+	if err := d.Set(Key{"b"}, 2); err != nil || string(d.Bytes()) != "a = 1 # one\nb = 2\n" {
+		t.Errorf("edited: %q, %v", d.Bytes(), err)
+	}
+	if _, err := NewParser(append([]byte("a = 1\n"), bom...)).Parse(); err == nil {
+		t.Error("a mark inside the input was read")
+	}
+}
+
+// TestAnEditWritesLFLineEnds: a document with CRLF ends, all or some, has LF ends
+// alone once an edit changed it, and its own while none did.
+func TestAnEditWritesLFLineEnds(t *testing.T) {
+	for _, doc := range []string{"# c\r\na = 1\r\n\r\n[t]\r\nk = [\r\n  1,\r\n]\r\n", "a = 1\r\n\n[t]\nk = [\r\n  1,\n]\r\n"} {
+		d, err := ParseDocument([]byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Set(Key{"a"}, 1); err != nil || string(d.Bytes()) != doc {
+			t.Fatalf("a value set to what it reads: %q, %v", d.Bytes(), err)
+		}
+		if _, err := d.Delete(Key{"none"}); err != nil || string(d.Bytes()) != doc {
+			t.Fatalf("a key it lacks deleted: %q, %v", d.Bytes(), err)
+		}
+		if err := d.Set(Key{"t", "k"}, []int{1, 2}); err != nil {
+			t.Fatal(err)
+		}
+		if want := strings.ReplaceAll(strings.ReplaceAll(doc, "\r\n", "\n"), "  1,\n", "  1,\n  2,\n"); string(d.Bytes()) != want {
+			t.Errorf("edited:\n%q\nwant:\n%q", d.Bytes(), want)
+		}
+	}
+}
+
 // TestSetEditsInsideAValue: an inline table keeps its keys' order and spelling
 // around the one set, added last or deleted, a dotted key joining the dotted; an
 // array keeps each element that reads the same with the lines that are its own.
@@ -526,11 +614,11 @@ func TestSetEditsInsideAValue(t *testing.T) {
 				return cmp.Or(d.Set(Key{"a"}, []int{1, 2}), d.Set(Key{"b", "k"}, 1), d.Set(Key{"c"}, []int{1}))
 			},
 			"a = [1, 2]\nb = { k = 1 }\nc = [\n  1\n  # none\n]\n"},
-		{"every key of a table of many lines", "s = {\r\n  a = 1,\r\n}\r\nl = [\r\n  1,\r\n]\r\n",
+		{"every key of a table of many lines", "s = {\n  a = 1,\n}\nl = [\n  1,\n]\n",
 			func(d *Document) error {
 				return cmp.Or(d.Set(Key{"s"}, map[string]int{"b": 2}), d.Set(Key{"l"}, []int{1, 2}))
 			},
-			"s = {\r\n  b = 2,\r\n}\r\nl = [\r\n  1,\r\n  2,\r\n]\r\n"},
+			"s = {\n  b = 2,\n}\nl = [\n  1,\n  2,\n]\n"},
 		{"a value emptied", "a = [1, 2]\nb = { k = 1 }\n",
 			func(d *Document) error { return cmp.Or(d.Set(Key{"a"}, []int{}), del(d, Key{"b", "k"})) },
 			"a = []\nb = {}\n"},
@@ -754,7 +842,7 @@ func FuzzDocument(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if string(d.Bytes()) != string(data) {
+		if data = bytes.TrimPrefix(data, bom); string(d.Bytes()) != string(data) {
 			t.Fatal("a parsed document changed its bytes")
 		}
 		tree, _ := NewParser(data).Parse() // the edits below must not read one a test changed
@@ -891,8 +979,9 @@ func has(tree map[string]any, k Key) bool { return value(tree, k) != nil }
 // keptLines reports every line of part is a line of whole, in whole's order; a
 // last line may gain its newline
 func keptLines(part, whole []byte) bool {
-	lines := strings.Split(string(whole), "\n")
-	for _, l := range strings.Split(string(part), "\n") {
+	lf := strings.NewReplacer("\r\n", "\n") // an edit leaves no CRLF
+	lines := strings.Split(lf.Replace(string(whole)), "\n")
+	for _, l := range strings.Split(lf.Replace(string(part)), "\n") {
 		for len(lines) > 0 && lines[0] != l {
 			lines = lines[1:]
 		}

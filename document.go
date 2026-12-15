@@ -73,9 +73,10 @@ func (s statement) path() Key {
 	return append(slices.Clip(s.scope), s.key...)
 }
 
-// ParseDocument parses data as Parse does and keeps it for editing; an edit
-// writes a new slice, never into data
+// ParseDocument parses data as Parse does and keeps it for editing, less a byte
+// order mark that opens it; an edit writes a new slice, never into data
 func ParseDocument(data []byte) (*Document, error) {
+	data = bytes.TrimPrefix(data, bom)
 	tree, err := NewParser(data).Parse()
 	if err != nil {
 		return nil, err
@@ -338,17 +339,23 @@ func unmapped(data any, t reflect.Type, at Key, seen map[string]Key, depth int) 
 	}
 }
 
-// Delete removes key and every key under it, each statement setting one and each
-// header naming one, in every table of an array of tables, with the comments that
+// Delete removes each of keys and every key under it, each statement setting one and
+// each header naming one, in every table of an array of tables, with the comments that
 // are theirs; a run of statements going whole takes its comments and one blank run
 // beside it. A key inside an inline table goes from it, and from every table of an
 // array it is reached through. It reports whether anything was removed.
-func (d *Document) Delete(key Key) (bool, error) {
+func (d *Document) Delete(keys ...Key) (bool, error) {
 	was := *d
+	named := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		named[k.String()] = true
+	}
 	gone := make([]bool, len(d.stmts))
 	some := false
 	for i, s := range d.stmts {
-		gone[i] = s.path().under(key)
+		for p := s.path(); len(p) > 0 && !gone[i]; p = p[:len(p)-1] {
+			gone[i] = named[p.String()]
+		}
 		some = some || gone[i]
 	}
 	if some {
@@ -356,7 +363,7 @@ func (d *Document) Delete(key Key) (bool, error) {
 			return false, err
 		}
 	}
-	inside, err := d.dropInside(key)
+	inside, err := d.dropInside(keys)
 	if err != nil {
 		*d = was
 		return false, err
@@ -364,22 +371,32 @@ func (d *Document) Delete(key Key) (bool, error) {
 	return some || inside, nil
 }
 
-// dropInside removes key from each value written inline that holds it, and reports
-// whether one did
-func (d *Document) dropInside(key Key) (bool, error) {
+// dropInside removes each of keys from each value written inline that holds it, and
+// reports whether one did
+func (d *Document) dropInside(keys []Key) (bool, error) {
+	under := make(map[string][]Key) // by a path's spelling, the keys that lie inside it
+	for _, k := range keys {
+		for n := 1; n < len(k); n++ {
+			under[k[:n].String()] = append(under[k[:n].String()], k)
+		}
+	}
 	var out []byte
 	at := 0
 	for _, s := range d.stmts {
 		p := s.path()
-		if s.header || len(p) >= len(key) || !key.under(p) || !d.inline(s) {
+		if s.header || !d.inline(s) || len(under[p.String()]) == 0 {
 			continue
 		}
 		old, err := d.valueOf(s)
 		if err != nil {
 			return false, err
 		}
-		next, ok := without(old, key[len(p):])
-		if !ok {
+		next, some := old, false
+		for _, k := range under[p.String()] {
+			less, ok := without(next, k[len(p):])
+			next, some = less, some || ok
+		}
+		if !some {
 			continue
 		}
 		sh := d.shapeOf(s.value[0])
@@ -1180,18 +1197,13 @@ func (d *Document) emit(s *shape, slots []slot) []byte {
 	if n > 0 {
 		tail = d.data[s.parts[n-1].end : s.to-1]
 	}
-	// lines says a part added goes on a line of its own, after indent and before eol
-	var indent, eol []byte
+	// lines says a part added goes on a line of its own, after indent
+	var indent []byte
 	lines := false
-	model := func(lead, end []byte) {
-		indent, eol, lines = lead[bytes.LastIndexByte(lead, '\n')+1:], []byte("\n"), true
-		if bytes.HasSuffix(end, []byte("\r\n")) {
-			eol = []byte("\r\n")
-		}
-	}
+	model := func(lead []byte) { indent, lines = lead[bytes.LastIndexByte(lead, '\n')+1:], true }
 	blank := len(bytes.TrimSpace(tail)) == 0
 	if n == 0 && s.head > s.from+1 {
-		if model(tail[:len(tail)-len(bytes.TrimLeft(tail, " \t"))], d.data[:s.head]); blank {
+		if model(tail[:len(tail)-len(bytes.TrimLeft(tail, " \t"))]); blank {
 			indent = slices.Concat(tail, []byte("\t"))
 		}
 	}
@@ -1200,7 +1212,7 @@ func (d *Document) emit(s *shape, slots []slot) []byte {
 	for k, sl := range slots {
 		if i := sl.i; i >= 0 {
 			if lines = own[i]; lines {
-				model(d.data[s.parts[i].lead:s.parts[i].from], d.data[:s.parts[i].end])
+				model(d.data[s.parts[i].lead:s.parts[i].from])
 			}
 			if p := &s.parts[i]; !sl.gone {
 				body := slices.Concat(d.data[p.from:p.value.from], sl.text, d.data[p.to:max(p.comma, p.to)])
@@ -1218,12 +1230,12 @@ func (d *Document) emit(s *shape, slots []slot) []byte {
 			}
 		}
 		if next >= 0 && own[next] {
-			model(d.data[s.parts[next].lead:s.parts[next].from], d.data[:s.parts[next].end])
+			model(d.data[s.parts[next].lead:s.parts[next].from])
 		}
 		c := cell{body: sl.text}
 		switch {
 		case lines:
-			c.lead, c.post = indent, eol
+			c.lead, c.post = indent, []byte("\n")
 		case len(cells) > 0: // it takes the rest of the line of the cell before it
 			last := &cells[len(cells)-1]
 			c.lead, c.post, last.post = []byte(" "), last.post, nil
@@ -1720,8 +1732,13 @@ func (d *Document) lines(s statement, key Key) []byte {
 	return out
 }
 
-// replace makes data the document once it parses
+// replace makes data the document once it parses. What an edit changed has LF
+// line ends throughout: a document with CRLF ends, all or some, would else keep
+// both.
 func (d *Document) replace(data []byte) error {
+	if !bytes.Equal(data, d.data) {
+		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	}
 	next, err := ParseDocument(data)
 	if err != nil {
 		return fmt.Errorf("edit refused: %w", err)
