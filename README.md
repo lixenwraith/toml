@@ -440,15 +440,14 @@ with = { pos = ["${beat}"], deg = ["${deg}"] }
   `body`. An open parameter left out is so passed its default, and one that
   invokes expands there.
 
-Definitions are checked when read: a name that is no identifier, an unknown
-key, an unknown type, a default of the wrong type, a reference or an expression
-naming no parameter, an expression that does not read, a parameter the
-definition declares and no template of it names, and a `base` or `with`
-breaking a rule above are errors before any use. A body
-is read once, into the template every invocation instantiates, so an expansion
-costs what it reads and writes: the document, and the values it writes.
-Expansion is a pure function of the documents given, so equal bytes expand to
-equal trees.
+Definitions are checked when read: a name that is no identifier, an unknown key,
+an unknown type, a default of the wrong type, a reference or an expression
+naming no parameter, an expression that cannot be read, a parameter the
+definition declares and no template of it names, and a `base` or `with` breaking
+a rule above are errors before any use. A body is read once, into the template
+every invocation instantiates, so an expansion costs what it reads and writes:
+the document, and the values it writes. Expansion is a pure function of the
+documents given, so equal bytes expand to equal trees.
 
 `ExpandOrigin` is `ExpandIn` that also returns an `Origin`: where the document
 wrote each part of the result. `Key` and `Element` walk it as a path walks the
@@ -457,8 +456,8 @@ elements one invocation spliced in or gave under `each` share, and `Invoked`
 says an invocation wrote the part, so nothing under it is the document's. For a
 key an `expand` wrote, `Expand` says which invocation: its place in the key's
 array, -1 where it stands there alone, and how many tables above the key's own
-the one holding `expand` is. A nil `Origin` is a part written as it stands. A fault found in a decoded result is so
-placed on what its author wrote:
+the one holding `expand` is. A nil `Origin` is a part written as it stands. A
+fault found in a decoded result is so placed on what its author wrote:
 
 ```go
 out, origin, err := set.ExpandOrigin(nil, doc) // nil: a budget of its own
@@ -467,12 +466,12 @@ written, at := origin.Key("states").Key("A").Key("on_enter").Element(4)
 // an invocation stands there
 ```
 
-`Check` judges a set every `Define` has been given: what its bodies and
-defaults invoke by a name written out. A macro the set lacks, an argument the
-macro does not take, one written out of the wrong type, a required one left
-out, `each` where no array holds it, and a macro that always reaches itself are
-errors there, under an `expand` as anywhere, where `Expand` reports them only for a document that reaches
-them. A name spelled from arguments is not judged.
+`Check` judges a set every `Define` has been given: what its bodies and defaults
+invoke by a name written out. A macro the set lacks, an argument the macro does
+not take, one written out of the wrong type, a required one left out, `each`
+where no array holds it, and a macro that always reaches itself are errors
+there, under an `expand` as anywhere, where `Expand` reports them only for a
+document that reaches them. A name spelled from arguments is not judged.
 
 `Macros` lists a set's macros for a tool, in the order of their names: each
 `Macro` with its `doc` line and its base, and its parameters in their places,
@@ -575,9 +574,9 @@ folded, err := set.Fold(value) // expands to value again
 - **Left alone.** A body that invokes by a name spelled from arguments
   (`"${theme}Fg"`); a value computed from a parameter nothing else in the body
   gives; a table that takes keys from an `expand`, which a fold neither reads
-  back nor writes; text around more than one reference still unknown, whose split nothing
-  settles; an `each` written as one reference; a table holding nothing but zero
-  values; and macros the set does not hold. A run of single
+  back nor writes; text around more than one reference still unknown, whose
+  split nothing settles; an `each` written as one reference; a table holding
+  nothing but zero values; and macros the set does not hold. A run of single
   elements is not gathered into one invocation with `each`: only a body's own
   `each` is read back.
 

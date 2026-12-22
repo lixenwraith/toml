@@ -17,6 +17,15 @@ instead.
 - The compiler reads `Define`'s own copy of `[macros]`, which holds no
   `[]map[string]any`: a template's static value is `[]any` all the way down,
   and the fold's comparisons (`same`, `nth`, `splice`) read nothing else.
+- An expression's `scope` is a struct that holds the expander or the folder,
+  never an interface: a method called through one moves the expander to the
+  heap, an allocation an `Expand`.
+- A `range` is a `series` until an array is taken from it. Built where it is
+  read, a fold that tries an `each` from every position of a long array
+  computes the range at each of them and passes its bound.
+- A fit `found` writes wrong fails no test by name: the whole result does not
+  expand back, the fold runs again with every fit expanded, and the value
+  comes back unfolded, or as `fold exceeds` its steps on a long array.
 - A fuzz seed that does not define tests nothing: both targets return at the
   first refusal. A seed with a parameter no template names, or a macro name
   that is no identifier, is such a seed.
