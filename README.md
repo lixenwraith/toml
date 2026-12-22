@@ -237,7 +237,7 @@ reading its text.
 import "github.com/lixenwraith/toml/macro"
 
 doc, err := toml.NewParser(data).Parse()
-doc, err = macro.ExpandDocument(doc) // a document that defines its own macros
+doc, err = macro.ExpandDocument(doc) // a document that defines its own macros, checked whole
 err = toml.Decode(doc, &target)
 
 set := macro.NewSet()        // one set shared by several documents
@@ -260,17 +260,64 @@ first no digit:
 
 - `params`: parameter name to type: `int`, `float` (an integer is accepted),
   `bool`, `string`, `table`, `array` or `any`; `macro` and `each` are reserved.
+  `index` is an `int` whose default is its invocation's place in its `each`,
+  counted from zero, and zero where the invocation stands alone.
 - `defaults`: values for optional parameters; every other parameter is required.
 - `doc`: one line for authors, which `Macros` returns.
+- `docs`: a line for a parameter, name to text, and `order`: the parameters'
+  places in a form that lists them, an array of their names, those it leaves
+  out following by name. Neither changes what the macro expands to.
 - `body`: any value: a table, an array, a string or a number.
 - `base` and `with`, in place of `body`: the macro is written over another
   (below).
 
-Inside a body, `${name}` names a parameter, in a string or in a key. A string
-that is exactly one reference becomes the argument itself, of any type;
+Inside a body, `${name}` names a parameter, in a string or in a key, and
+`$name` is the same reference: the longest name that follows the `$`, so the
+braces stay where a letter, a digit or `_` comes after (`"${side}_total"`). A
+string that is exactly one reference becomes the argument itself, of any type;
 elsewhere the argument is spliced into the text and must be a string, an integer
 or a boolean. `$$` is a literal `$`; any other `$` in a body is an error. Only
 bodies are templates: an argument's own text is never scanned.
+
+Any other `${...}` is an expression over the macro's parameters, computed each
+time the body is instantiated. Where a reference may stand, it stands: a whole
+string gives its value, of any type, and inside text or a key it is spliced, a
+string, an integer or a boolean.
+
+```toml
+[macros.Show]
+params = { button = "int" }
+body = { button = "$button", delay_ms = "${100 + button * 200}", pad = "pad${button % 4 + 1}" }
+```
+
+- **Values** are integers, floats, booleans, strings, and the tables and
+  arrays arguments hold. A number is written as the parser reads one, unsigned
+  (`7`, `0x1F`, `1.5`, `1e3`), a string between single quotes with no escapes
+  (`'boss'`), and `true` and `false` as themselves.
+- **A parameter reads as its type**: a `float` parameter is a float however its
+  argument was written, and an `any` parameter, an element and a field are what
+  was written.
+- **Arithmetic**, `+ - * / %` and a leading `-`. Integers are 64-bit and
+  checked: an overflow and a division by zero are errors, and `/` and `%`
+  between integers truncate toward zero. A float on either side makes a float,
+  each operation rounded alone, and a result that is not finite is an error.
+- **Comparison**, `== != < <= > >=`, of two numbers or two strings, and for
+  the first two of two booleans. `&&`, `||` and `!` take booleans and compute
+  no more than they need, and `c ? a : b` computes one of its two.
+- **Parts**: `t.name` is a table's field, `a[i]` an array's element counted
+  from zero, and `t[key]` a field under a computed key. A field the table lacks
+  and an index outside the array are errors.
+- **Functions**: `abs(x)`; `min` and `max` of two to eight, a float among them
+  making the result one; `len(array)`; `range(n)`, `range(from, to)` and
+  `range(from, to, step)`, an array of integers that leaves `to` out;
+  `str(x)`, an integer or a boolean as text; `ord(s)`, the code point of a
+  one-character string; `pi()`. A name is a function only before its `(`, so a
+  parameter may share it.
+
+There are no loops and no functions of an author's own: a macro is the function
+and `each` the loop. Nothing computed depends on the machine: no operation is
+fused with another, a float is never written into text, and the functions whose
+results differ between architectures are left out.
 
 Any table with a `macro` key is an invocation; its other keys are arguments,
 checked against the parameters' types. Bodies may invoke other macros and
@@ -308,6 +355,33 @@ body = { pos = "${pos}", deg = "${deg}", dur = "${dur}", vel = "${vel}" }
 instr = "lead"
 event = [{ macro = "Note", each = { pos = [0, 4, 8], deg = [0, 2, 4], vel = 0.8 } }]
 ```
+
+A table may also hold `expand`: an invocation, or an array of them, where
+`each` may stand as in any array. Each must expand to a table, and the table
+holding `expand` takes that table's keys beside its own, so one invocation
+writes several keys of a table:
+
+```toml
+[macros.Leg]
+params = { name = "string", i = "index", to = "string" }
+body = { "$name$i" = { parent = "Root", target = "$to" } }
+
+[states]
+Idle = { parent = "Root" }
+
+[[states.expand]]
+macro = "Leg"
+name = "Hook"
+each = { to = ["Aim", "Fire"] }
+```
+
+`states` then holds `Idle`, `Hook0` and `Hook1`. Where two of them hold a table
+under one key, the table's own or an expansion's, the two merge key by key, at
+any depth, so a block at a document's root brings its states and its region to
+tables the document writes too; any other two values under one key are an error
+that names the key. A body's tables take `expand` as a document's do. The key is
+reserved as `macro` and `each` are: no parameter has the name, an invocation and
+an `each` do not hold it, and arguments do not spell it.
 
 A default is checked as written, so one that invokes is a `table` or `any`
 parameter's. It expands when its parameter is used and is one value there, as
@@ -354,7 +428,8 @@ with = { pos = ["${beat}"], deg = ["${deg}"] }
   an array to `Lead` and an integer to `Stab`). Declaring a name the base leaves
   open is an error.
 - `defaults` gives or replaces the default of any of those parameters, checked
-  against that parameter's type.
+  against that parameter's type, and `docs` its line: an open parameter keeps
+  the base's until the macro gives another. `order` is the macro's own.
 - `with` is a template as a body is: `${name}` names any of the macro's
   parameters. A value in it written without `$` that invokes nothing is checked
   against the base's type when the definition is read; any other is checked at
@@ -365,22 +440,25 @@ with = { pos = ["${beat}"], deg = ["${deg}"] }
   `body`. An open parameter left out is so passed its default, and one that
   invokes expands there.
 
-Definitions are checked when read: a name that is no identifier, an unknown
-key, an unknown type, a default of the wrong type, a `${name}` naming no
-parameter, a parameter the definition declares and no `${name}` of it names,
-and a `base` or `with` breaking a rule above are errors before any use. A body
-is read once, into the template every invocation instantiates, so an expansion
-costs what it reads and writes: the document, and the values it writes.
-Expansion is a pure function of the documents given, so equal bytes expand to
-equal trees.
+Definitions are checked when read: a name that is no identifier, an unknown key,
+an unknown type, a default of the wrong type, a reference or an expression
+naming no parameter, an expression that cannot be read, a parameter the
+definition declares and no template of it names, and a `base` or `with` breaking
+a rule above are errors before any use. A body is read once, into the template
+every invocation instantiates, so an expansion costs what it reads and writes:
+the document, and the values it writes. Expansion is a pure function of the
+documents given, so equal bytes expand to equal trees.
 
 `ExpandOrigin` is `ExpandIn` that also returns an `Origin`: where the document
 wrote each part of the result. `Key` and `Element` walk it as a path walks the
 result. `Element` gives the index of the element the document wrote, which the
 elements one invocation spliced in or gave under `each` share, and `Invoked`
-says an invocation wrote the part, so nothing under it is the document's. A nil
-`Origin` is a part written as it stands. A fault found in a decoded result is so
-placed on what its author wrote:
+says an invocation wrote the part, so nothing under it is the document's. For a
+key an `expand` wrote, `Expand` says which invocation: its place in the key's
+array, -1 where it stands there alone, and how many tables above the key's own
+the one holding `expand` is; a key another of them merged in below has an
+origin of its own, so the deepest on a path is the key's writer. A nil `Origin` is a part written as it stands. A
+fault found in a decoded result is so placed on what its author wrote:
 
 ```go
 out, origin, err := set.ExpandOrigin(nil, doc) // nil: a budget of its own
@@ -389,17 +467,20 @@ written, at := origin.Key("states").Key("A").Key("on_enter").Element(4)
 // an invocation stands there
 ```
 
-`Check` judges a set every `Define` has been given: what its bodies and
-defaults invoke by a name written out. A macro the set lacks, an argument the
-macro does not take, one written out of the wrong type, a required one left
-out, `each` where no array holds it, and a macro that always reaches itself are
-errors there, where `Expand` reports them only for a document that reaches
-them. A name spelled from arguments is not judged.
+`Check` judges a set every `Define` has been given: what its bodies and defaults
+invoke by a name written out. A macro the set lacks, an argument the macro does
+not take, one written out of the wrong type, a required one left out, `each`
+where no array holds it, and a macro that always reaches itself are errors
+there, under an `expand` as anywhere, where `Expand` reports them only for a
+document that reaches them. A name spelled from arguments is not judged.
+`ExpandDocument` holds its document's whole set, and checks it so before it
+expands.
 
 `Macros` lists a set's macros for a tool, in the order of their names: each
-`Macro` with its `doc` line and its base, each `Param` with its type, its
-default as written or that it is required, and whether its base left it open.
-What it returns is the caller's own.
+`Macro` with its `doc` line and its base, and its parameters in their places,
+each `Param` with its line, its type, its default as written or that it is
+required, and whether its base left it open. What it returns is the caller's
+own.
 
 `Expand` does not modify its document, and its result shares no table or array
 with the document or the set: writing over a result reaches neither. Arrays come
@@ -418,13 +499,23 @@ bound is an error:
   deeper than 32, a base being one;
 - `Set.MaxValues` values written by one `Expand`, `DefaultMaxValues` (2^18)
   when zero: each value a body writes, a copied argument's or default's among
-  them. `ExpandIn` spends a `Budget` in that budget's place: the documents
+  them. An expression is charged as it computes: a value for each term, each
+  time, and a table or an array it gives is copied and charged as a placed
+  argument is. A `range` is built only where an array is taken from it, its
+  elements charged first: its length and its elements are read without it.
+  Text costs its length: a value more for each 256 bytes a text or a spelled
+  key writes, and for each 256 a comparison of two strings reads.
+  `ExpandIn` spends a `Budget` in that budget's place: the documents
   expanded under one `Budget` share its `Max`, and its `Spent` is what they
   wrote. A loader whose files must be bounded together passes them one; a
   nil `Budget` is one of the call's own;
 - a result nested deeper than 1000 levels, which is what `Decode` and `Marshal`
-  take, and a document nested so before it expands;
+  take, and a document nested so before it expands, its invocations among
+  them, one the argument of the next;
 - a macro of more than 64 parameters, those a base leaves open among them;
+- an expression of more than 256 terms or nested deeper than 32, and a text
+  or a key of more than 64 references, each refused where it passes the bound
+  as it is read, and a `range` of more than 2^16 elements;
 - more than 2^16 parameters left open by bases through one set: each costs its
   macro what a declared one does, and its document nothing.
 
@@ -433,6 +524,20 @@ An error names the invocation path through every macro involved,
 document writes it, and `with` for `body` in a macro over a base. What it quotes
 of a document is cut to 32 bytes and a path to 64 steps, so an error stays small
 whatever the document.
+
+That error is an `*Error`, which holds what its text spells. `Path` is the way
+down the document to the invocation, a string a key and an int an element's
+index as written. `Err` is the fault there: an `*Error` again for the macro
+entered, its `Macro` named and its `Path` the way down the definition, and so
+on to what is wrong. One from `Define` or `Check` starts at its macro, so a
+loader of several files can name the one that defines it:
+
+```go
+var fault *macro.Error
+if errors.As(err, &fault) && fault.Macro != "" {
+    // a definition's own: under macros.<fault.Macro>, at fault.Path
+}
+```
 
 `Fold` is the inverse of `Expand`: given an expanded value, a whole document or
 a part of one, it returns the value with every part that an invocation of one of
@@ -459,6 +564,15 @@ folded, err := set.Fold(value) // expands to value again
   Then the fewest arguments, then the first name, so one value always folds
   one way.
 - **Defaults.** An argument equal to its parameter's default is left out.
+- **Computed values.** What a body computes is checked, never solved for: once
+  the rest of the body has bound its parameters, the expression is computed and
+  compared. A parameter only expressions read is so left to its default: its
+  macro folds where the value is what the default computes, and nowhere else,
+  and with no default, or a table read only through its fields, not at all. A
+  column an `each` computes is computed once, after the fields beside its
+  array have been read, and a key an expression spells from the other fields
+  of its table. An `index` is its place in a body's own `each`, and is written
+  as an argument only where it is not the place.
 - **The same value.** A fold's expansion is its value again under one rule,
   made for what `Marshal` writes of a Go struct, where a field at its zero
   value is absent and a float field writes `1.0` where a body wrote `1`:
@@ -479,7 +593,9 @@ folded, err := set.Fold(value) // expands to value again
   invocation that does not come back is dropped and its part left as it was.
 - **A fixed point.** Folding a fold's expansion gives the fold again.
 - **Left alone.** A body that invokes by a name spelled from arguments
-  (`"${theme}Fg"`); text around more than one reference still unknown, whose
+  (`"${theme}Fg"`); a value computed from a parameter nothing else in the body
+  gives; a table that takes keys from an `expand`, which a fold neither reads
+  back nor writes; text around more than one reference still unknown, whose
   split nothing settles; an `each` written as one reference; a table holding
   nothing but zero values; and macros the set does not hold. A run of single
   elements is not gathered into one invocation with `each`: only a body's own
@@ -489,9 +605,9 @@ folded, err := set.Fold(value) // expands to value again
 the value or the set; arrays come back as `[]any`. It spends no caller's budget,
 and what it writes expands within `Set.MaxValues`. It refuses what `Expand`
 refuses, a value holding `[macros]` or nested deeper than 1000 levels, and it is
-bounded: a fold takes at most 64 steps, a value read, compared or written, for
-each value of its input times each value the set's macros hold, and passing that
-is an error.
+bounded: a fold takes at most 64 steps, a value read, compared or written or a
+term computed, for each value of its input times each value and term the set's
+macros hold, and passing that is an error.
 
 ## Deliberate subset and deviations
 

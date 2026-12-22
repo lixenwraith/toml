@@ -1,6 +1,7 @@
 package macro
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -125,6 +126,27 @@ say = { action = "EmitEvent", event = "Message", payload = { message = "costs ${
 `)
 }
 
+// $name is ${name}: the longest name that follows the $, so braces part a name
+// from a letter, a digit or _ after it.
+func TestADollarNameIsItsBracedForm(t *testing.T) {
+	equal(t, expand(t, `
+[macros.M]
+params = { n = "int", side = "string", side_x = "string" }
+body = { whole = "$n", "$side-key" = "$side/$n.$$n", braced = "${side}_x", long = "$side_x" }
+[out]
+macro = "M"
+n = 3
+side = "l"
+side_x = "far"`), `
+[out]
+whole = 3
+l-key = "l/3.$n"
+braced = "l_x"
+long = "far"`)
+	refuse(t, "[macros.M]\nparams = { side = \"string\" }\nbody = \"$side_total\"\n", `undeclared parameter "side_total"`)
+	refuse(t, "[macros.M]\nbody = \"$5\"\n", `a literal $ is written $$`)
+}
+
 func TestMalformedMacrosAreRejected(t *testing.T) {
 	cases := []struct{ name, src, want string }{
 		{"unknown macro", `a = { macro = "Nope" }`, `unknown macro "Nope"`},
@@ -153,11 +175,13 @@ body = { a = "${y}" }`, `body.a: undeclared parameter "y"`},
 body = "5 $"`, `a literal $ is written $$`},
 		{"recursion", `
 [macros.A]
-body = { macro = "B" }
+params = { via = "string" }
+body = { macro = "${via}", via = "${via}" }
 [macros.B]
-body = [{ macro = "A" }]
+params = { via = "string" }
+body = { macro = "A", via = "${via}" }
 [x]
-a = { macro = "A" }`, `macro "A" invokes itself through A → B`},
+a = { macro = "A", via = "B" }`, `x.a: macro "A": body: macro "B": body: macro "A": invokes itself through A → B`},
 		{"each outside an array", `
 [macros.M]
 params = { y = "int" }
@@ -296,6 +320,52 @@ with = { follow = false, pos = ["${at}"] }
 	}
 }
 
+// A form lists a macro's parameters in the places order gives them, those it
+// leaves out after by name, each under the line docs gives it; a parameter its
+// base left open keeps the base's line until the macro gives another.
+func TestAParameterHasAPlaceAndALineOfItsOwn(t *testing.T) {
+	const line = `
+[macros.Line]
+params = { instr = "string", pos = "array", vel = "float", follow = "bool" }
+defaults = { vel = 0.5, follow = true }
+order = ["pos", "instr"]
+docs = { pos = "Steps the notes start on", vel = "How hard, 0 to 1" }
+body = { instr = "$instr", follow_chord = "$follow", pos = "$pos", vel = "$vel" }
+`
+	var s Set
+	if _, err := s.Define(parse(t, line+`
+[macros.Lead]
+base = "Line"
+order = ["vel"]
+docs = { pos = "Steps of the lead" }
+with = { instr = "lead", follow = false }
+`)); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, m := range s.Macros() {
+		for _, p := range m.Params {
+			got = append(got, m.Name+"."+p.Name+": "+p.Doc)
+		}
+	}
+	want := []string{"Lead.vel: How hard, 0 to 1", "Lead.pos: Steps of the lead",
+		"Line.pos: Steps the notes start on", "Line.instr: ", "Line.follow: ", "Line.vel: How hard, 0 to 1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	for _, c := range [][2]string{
+		{`order = ["pos", "nope"]`, `order names undeclared parameter "nope"`},
+		{`order = ["pos", "vel", "pos"]`, `order names parameter "pos" twice`},
+		{`order = "pos"`, `order must be an array of parameter names`},
+		{`docs = { nope = "x" }`, `doc for undeclared parameter "nope"`},
+		{`docs = { pos = 1 }`, `doc for "pos" must be a string`},
+	} {
+		src := strings.Replace(line, `order = ["pos", "instr"]`, "", 1)
+		src = strings.Replace(src, `docs = { pos = "Steps the notes start on", vel = "How hard, 0 to 1" }`, c[0], 1)
+		refuse(t, src, c[1])
+	}
+}
+
 // Check finds, with no document to reach it, what a body or a default invokes
 // by a name written out and could never expand. A name spelled from arguments,
 // and an each that may run no times, are left to the expansion.
@@ -310,7 +380,7 @@ func TestCheckResolvesWhatBodiesInvoke(t *testing.T) {
 		{"an argument in each and beside it", leaf + "[macros.M]\nbody = [{ macro = \"Leaf\", n = 1, each = { n = [1] } }]\n", `macro "M": body[0]: macro "Leaf": each: argument "n" is also given directly`},
 		{"each as a value", leaf + "[macros.M]\nbody = { a = { macro = \"Leaf\", each = { n = [1] } } }\n", `macro "M": body.a: each expands only inside an array`},
 		{"a default's invocation", "[macros.M]\nparams = { t = \"any\" }\ndefaults = { t = { macro = \"Nope\" } }\nbody = \"${t}\"\n", `macro "M": defaults.t: unknown macro "Nope"`},
-		{"a macro that reaches itself", "[macros.A]\nbody = { macro = \"B\" }\n[macros.B]\nbody = [{ macro = \"A\" }]\n", `macro "A" invokes itself through A → B`},
+		{"a macro that reaches itself", "[macros.A]\nbody = { macro = \"B\" }\n[macros.B]\nbody = [{ macro = \"A\" }]\n", `macro "A": invokes itself through A → B`},
 		{"a macro that reaches itself only under each", "[macros.A]\nparams = { ns = \"array\" }\nbody = [{ macro = \"A\", each = { ns = \"${ns}\" } }]\n", ""},
 	} {
 		var s Set
@@ -321,12 +391,91 @@ func TestCheckResolvesWhatBodiesInvoke(t *testing.T) {
 			t.Errorf("%s: got %v, want %q", c.name, err, c.want)
 		}
 	}
+	// A long way round is spelled no longer than an expansion would spell it
+	var ring strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&ring, "[macros.R%d]\nbody = { macro = \"R%d\" }\n", i, (i+1)%200)
+	}
+	var round Set
+	if _, err := round.Define(parse(t, ring.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := round.Check(); err == nil || len(err.Error()) > 512 || !strings.HasSuffix(err.Error(), " → ...") {
+		t.Errorf("a macro that reaches itself through 200: %v", err)
+	}
 	var s Set
 	if _, err := s.Define(parse(t, "[macros.M]\nbody = { macro = \"Later\" }\n")); err != nil || s.Check() == nil {
 		t.Fatalf("a body naming a macro the set lacks: %v", err)
 	}
 	if _, err := s.Define(parse(t, "[macros.Later]\nbody = 1\n")); err != nil || s.Check() != nil {
 		t.Fatalf("the same once a later Define brings it: %v, %v", err, s.Check())
+	}
+}
+
+// A document that defines its own macros brings the whole set, so it is
+// refused for a macro's fault that none of its invocations reaches. A set
+// expanding the same document reports only what the document reaches.
+func TestADocumentThatDefinesItsMacrosIsCheckedWhole(t *testing.T) {
+	const src = "[macros.Orphan]\nbody = { on_enter = [{ macro = \"Nope\" }] }\n[macros.Used]\nbody = 1\n[x]\na = { macro = \"Used\" }\n"
+	_, err := ExpandDocument(parse(t, src))
+	if want := `macro "Orphan": body.on_enter[0]: unknown macro "Nope"`; err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+	got, _, err := through(t, src)
+	if err != nil {
+		t.Fatalf("through a set, the fault not reached: %v", err)
+	}
+	equal(t, got, "[x]\na = 1\n")
+}
+
+// An error holds what its text spells: the document's path to the invocation,
+// then each macro entered and the path down its definition, an index as
+// written. One from Define or Check starts at its macro, so a loader can name
+// the file that defines it.
+func TestAnErrorCarriesItsMacroAndItsPath(t *testing.T) {
+	const defs = "[macros.Emit]\nparams = { event = \"string\" }\nbody = { emit = \"$event\" }\n" +
+		"[macros.Tower]\nbody = { on_enter = [{ keep = true }, { macro = \"Emit\" }] }\n"
+	var s Set
+	rest, err := s.Define(parse(t, defs+"[states]\nA = [{ k = 1 }, { macro = \"Tower\" }]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, expanded := s.Expand(rest)
+	_, twice := s.Define(parse(t, "[macros.Emit]\nbody = 1\n"))
+	_, read := NewSet().Define(parse(t, "[macros.M]\nbody = { a = [1, \"${y}\"] }\n"))
+	type frame struct {
+		macro string
+		path  []any
+	}
+	for _, c := range []struct {
+		name string
+		err  error
+		want []frame
+		what string
+	}{
+		{"an expansion", expanded, []frame{{"", []any{"states", "A", 1}}, {"Tower", []any{"body", "on_enter", 1}}, {"Emit", nil}}, `missing argument "event"`},
+		{"a check", s.Check(), []frame{{"Tower", []any{"body", "on_enter", 1}}, {"Emit", nil}}, `missing argument "event"`},
+		{"a definition", read, []frame{{"M", []any{"body", "a", 1}}}, `undeclared parameter "y"`},
+		{"a name defined twice", twice, []frame{{"Emit", nil}}, "defined twice"},
+	} {
+		err := c.err
+		for i, want := range c.want {
+			var e *Error
+			if !errors.As(err, &e) || e.Macro != want.macro || !reflect.DeepEqual(e.Path, want.path) {
+				t.Fatalf("%s: frame %d of %v is %+v, want %+v", c.name, i, c.err, e, want)
+			}
+			err = e.Err
+		}
+		if err == nil || err.Error() != c.what {
+			t.Errorf("%s: what is wrong is %v, want %q", c.name, err, c.what)
+		}
+	}
+	if want := `states.A[1]: macro "Tower": body.on_enter[1]: macro "Emit": missing argument "event"`; expanded.Error() != want {
+		t.Errorf("got %v, want %q", expanded, want)
+	}
+	// One errors.As did not find prints as any nil does
+	if got := fmt.Sprint((*Error)(nil)); got != "<nil>" {
+		t.Errorf("a nil *Error prints %q", got)
 	}
 }
 
@@ -447,6 +596,22 @@ func TestExpansionIsBounded(t *testing.T) {
 	} {
 		if _, err := ExpandDocument(parse(t, c.src)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+
+	// One invocation the argument of the next stands at one depth of the result,
+	// so a document's invocations nest no deeper than a result may
+	var pass Set
+	if _, err := pass.Define(parse(t, "[macros.I]\nparams = { a = \"any\" }\nbody = \"$a\"\n")); err != nil {
+		t.Fatal(err)
+	}
+	for n, fits := range map[int]bool{maxNesting: true, maxNesting + 1: false} {
+		var v any = int64(1)
+		for range n {
+			v = map[string]any{"macro": "I", "a": v}
+		}
+		if _, err := pass.Expand(map[string]any{"x": v}); (err == nil) != fits {
+			t.Errorf("%d invocations, each the argument of the next: %v", n, err)
 		}
 	}
 
@@ -840,9 +1005,13 @@ transitions = [{ target = "N" }, { target = "N", actions = [{ action = "EmitEven
 		{`{ timeout_ms = "5 $$" }`, `argument "timeout_ms": want int, got string`},
 	} {
 		late := await + "[macros.M]\nbase = \"Await\"\nwith = " + c.with + "\n"
-		expand(t, late)
-		refuse(t, late+"[states]\nA = { macro = \"M\", request = {}, capture = \"c\", next = \"N\", fallback = \"F\" }\n",
-			`states.A: macro "M": with: macro "Await": `+c.want)
+		if _, _, err := through(t, late); err != nil {
+			t.Fatalf("with = %s, read and not invoked: %v", c.with, err)
+		}
+		_, _, err := through(t, late+"[states]\nA = { macro = \"M\", request = {}, capture = \"c\", next = \"N\", fallback = \"F\" }\n")
+		if want := `states.A: macro "M": with: macro "Await": ` + c.want; err == nil || err.Error() != want {
+			t.Fatalf("with = %s: got %v, want %q", c.with, err, want)
+		}
 	}
 }
 
@@ -969,10 +1138,10 @@ func TestAMacroIsNotItsOwnBase(t *testing.T) {
 		fmt.Fprintf(&b, "[macros.M%d]\nbase = \"M%d\"\n", i, (i+1)%5000)
 	}
 	for _, c := range []struct{ name, src, want string }{
-		{"itself", "[macros.A]\nbase = \"A\"\n", `macro "A" is its own base through "A"`},
-		{"through another", "[macros.A]\nbase = \"B\"\n[macros.B]\nbase = \"A\"\n", `macro "A" is its own base through "B"`},
-		{"under a macro over it", "[macros.A]\nbase = \"C\"\n[macros.B]\nbase = \"C\"\n[macros.C]\nbase = \"B\"\n", `macro "C" is its own base through "B"`},
-		{"through 5000", b.String(), `macro "M0" is its own base through "M4999"`},
+		{"itself", "[macros.A]\nbase = \"A\"\n", `macro "A": its own base through "A"`},
+		{"through another", "[macros.A]\nbase = \"B\"\n[macros.B]\nbase = \"A\"\n", `macro "A": its own base through "B"`},
+		{"under a macro over it", "[macros.A]\nbase = \"C\"\n[macros.B]\nbase = \"C\"\n[macros.C]\nbase = \"B\"\n", `macro "C": its own base through "B"`},
+		{"through 5000", b.String(), `macro "M0": its own base through "M4999"`},
 	} {
 		if _, err := ExpandDocument(parse(t, c.src)); err == nil || !strings.Contains(err.Error(), c.want) || len(err.Error()) > 1024 {
 			t.Errorf("%s: %.300v", c.name, err)
@@ -1051,7 +1220,7 @@ func TestErrorsNameThePathThroughWith(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			src := await + "[macros.M]\nbase = \"Await\"\nwith = { " + c.with + " }\n" +
 				"[states]\nA = { macro = \"M\", request = {}, capture = \"c\", next = \"N\", fallback = \"F\" }\n"
-			_, err := ExpandDocument(parse(t, src))
+			_, _, err := through(t, src)
 			if err == nil || !strings.Contains(err.Error(), c.want) || len(err.Error()) > 1024 {
 				t.Fatalf("got %.300v (%d bytes), want an error containing %q", err, len(fmt.Sprint(err)), c.want)
 			}
@@ -1191,6 +1360,11 @@ func FuzzExpandDocument(f *testing.F) {
 	f.Add("[macros.M]\nparams = { t = \"table\", l = \"array\" }\ndefaults = { l = [{ macro = \"N\" }] }\nbody = { a = \"${t}\", b = \"${t}\", \"k${l}\" = [\"${l}\"] }\n[macros.N]\nbody = [[1]]\n[[x]]\nmacro = \"M\"\nt = { u = [{}] }\n")
 	f.Add("[macros.A]\nbase = \"B\"\nparams = { b = \"int\" }\ndefaults = { a = 1 }\nwith = { b = [\"${b}\", { macro = \"C\" }] }\n[macros.B]\nparams = { a = \"int\", b = \"any\", c = \"table\" }\ndefaults = { c = { macro = \"C\" } }\nbody = { a = \"${a}\", b = \"${b}\", c = [\"${c}\"] }\n[macros.C]\nbase = \"B\"\nwith = { a = 2, b = {}, c = {} }\n[[x]]\nmacro = \"A\"\nb = 3\n")
 	f.Add("[macros.Hit]\nparams = { pos = \"int\", vel = \"any\" }\nbody = { pos = \"${pos}\", vel = \"${vel}\" }\n[macros.Drum]\nparams = { pos = \"array\", vel = \"any\", lists = \"table\" }\ndefaults = { lists = { pos = [9], vel = { k = [1] } } }\nbody = [{ macro = \"Hit\", each = { pos = \"${pos}\", vel = \"${vel}\" } }, { macro = \"Hit\", each = \"${lists}\" }]\n[x]\na = [{ macro = \"Drum\", each = { pos = [[0, 4]], vel = 0.5 } }, { macro = \"Drum\", pos = [2], vel = [0.25] }]\n")
+	f.Add("[macros.M]\nparams = { n = \"int\", at = \"table\", xs = \"array\" }\ndefaults = { xs = [1, [2]] }\nbody = { a = \"${n * 2 + 1}\", \"k${n % 3}\" = \"${n > 1 ? 'big' : 'small'}\", b = \"${at.x}\", c = \"${xs[len(xs) - 1]}\", d = \"${(xs)}\", e = [{ macro = \"N\", each = { v = \"${range(n)}\" } }] }\n[macros.N]\nparams = { v = \"any\" }\nbody = \"t$v\"\n[[x]]\nmacro = \"M\"\nn = 3\nat = { x = [{}] }\n")
+	f.Add("[macros.Row]\nparams = { name = \"string\", i = \"index\", gap = \"int\" }\ndefaults = { gap = 10 }\nbody = { name = \"$name\", i = \"$i\", at = \"${(i + 1) * gap}\" }\n[macros.Grid]\nparams = { names = \"array\" }\nbody = { rows = [{ macro = \"Row\", each = { name = \"$names\" } }] }\n[x]\ny = [{ macro = \"Grid\", names = [\"a\", \"b\"] }, { macro = \"Row\", name = \"c\", i = 2 }]\n")
+	f.Add("[macros.Leg]\nparams = { name = \"string\", i = \"index\", to = \"string\" }\nbody = { \"$name$i\" = { parent = \"Root\", to = \"$to\" } }\n[macros.Route]\nparams = { name = \"string\", legs = \"array\" }\nbody = { \"${name}Start\" = { to = \"${name}0\" }, expand = [{ macro = \"Leg\", name = \"$name\", each = { to = \"$legs\" } }], deep = { expand = { macro = \"Leg\", name = \"d\", to = \"$name\" } } }\n[states]\nHand = { deep = { own = 1 } }\n[[states.expand]]\nmacro = \"Route\"\nname = \"Hook\"\nlegs = [\"a\", \"b\"]\n[[expand]]\nmacro = \"Route\"\nname = \"states\"\nlegs = []\n")
+	f.Add("[macros.Line]\nparams = { instr = \"string\", pos = \"array\", vel = \"float\" }\ndefaults = { vel = 0.5 }\norder = [\"pos\", \"instr\"]\ndocs = { pos = \"steps\", vel = \"how hard\" }\nbody = { instr = \"$instr\", pos = \"$pos\", loud = \"${vel > 0.6 ? true : false}\" }\n[macros.Lead]\nbase = \"Line\"\norder = [\"vel\"]\ndocs = { pos = \"lead steps\" }\nwith = { instr = \"lead\" }\n[x]\ny = [{ macro = \"Lead\", pos = [1], vel = 1 }]\n")
+	f.Add("[macros.D]\nparams = { a = \"array\", f = \"float\" }\ndefaults = { f = 1 }\nbody = [\"${(a)}\", \"${f / 2 < 1.0 ? a : a[0]}\", \"${min(f, 0x10, 1e2) - ord('a') % 7}\"]\n[x]\nv = { macro = \"D\", a = { macro = \"D\", a = [1.5] } }\n")
 	f.Fuzz(func(t *testing.T, src string) {
 		doc, err := toml.NewParser([]byte(src)).Parse()
 		if err != nil {
@@ -1550,6 +1724,22 @@ event = [{ kind = "hit", vel = 1.0 }, { kind = "hit", pos = 4, vel = 0.5 }, { ki
 [doc]
 event = [{ macro = "Hit", pos = 0 }, { macro = "Hit", pos = 4, vel = 0.5 }, { kind = "hit", pos = 4, vel = 0.5, pan = 0 }]
 `)
+	// A text that spells nothing is a zero too, so the shape folds as the
+	// expansion it came from does, and the fold of its expansion is the fold
+	folds(t, `
+[macros.In]
+params = { s = "string" }
+body = { tag = "$s", e = { d = true }, z = { b = [] } }
+[macros.Out]
+params = { w = "string" }
+body = { kind = "out", in = { macro = "In", s = "${w}${w}" }, w = "$w" }
+
+[doc]
+v = { in = { e = { d = true } }, kind = "out" }
+`, `
+[doc]
+v = { macro = "Out", w = "" }
+`)
 }
 
 // A key a struct left out says only that an any parameter is some zero: a value
@@ -1737,6 +1927,10 @@ func FuzzFold(f *testing.F) {
 	f.Add("[macros.A]\nbase = \"B\"\nparams = { b = \"int\" }\ndefaults = { a = 1 }\nwith = { b = [\"${b}\", { macro = \"C\" }] }\n[macros.B]\nparams = { a = \"int\", b = \"any\", c = \"table\" }\ndefaults = { c = { macro = \"C\" } }\nbody = { a = \"${a}\", b = \"${b}\", c = [\"${c}\"] }\n[macros.C]\nbase = \"B\"\nwith = { a = 2, b = {}, c = {} }\n[[x]]\nmacro = \"A\"\nb = 3\n")
 	f.Add("[macros.Hit]\nparams = { pos = \"int\", vel = \"any\" }\nbody = { pos = \"${pos}\", vel = \"${vel}\" }\n[macros.Drum]\nparams = { pos = \"array\", vel = \"any\", lists = \"table\" }\ndefaults = { lists = { pos = [9], vel = { k = [1] } } }\nbody = [{ macro = \"Hit\", each = { pos = \"${pos}\", vel = \"${vel}\" } }, { macro = \"Hit\", each = \"${lists}\" }]\n[x]\na = [{ macro = \"Drum\", each = { pos = [[0, 4]], vel = 0.5 } }, { macro = \"Drum\", pos = [2], vel = [0.25] }]\n")
 	f.Add("[macros.Z]\nparams = { v = \"float\", p = \"any\" }\ndefaults = { p = false }\nbody = { A = \"${v}\", B = \"${p}\", C = [\"${p}\"] }\n[x]\ny = [{}, { C = [false] }]\n")
+	f.Add("[macros.Hit]\nparams = { pos = \"int\", vel = \"float\" }\ndefaults = { vel = 1 }\nbody = { pos = \"$pos\", end = \"${pos + 2}\", half = \"${vel / 2}\", \"k${pos % 2}\" = [\"p$pos-${pos * 2}\"] }\n[macros.Kick]\nparams = { bars = \"int\", at = \"table\" }\ndefaults = { bars = 1, at = { x = [1], y = 2 } }\nbody = { hits = [{ macro = \"Hit\", each = { pos = \"${range(0, bars * 8, 4)}\" } }], x = \"${at.x}\", y = \"${at.y > 1 ? at.x[0] : bars}\", z = [\"$bars\"] }\n[x]\na = [{ macro = \"Kick\" }, { macro = \"Kick\", bars = 2, at = { x = [3], y = 0 } }, { macro = \"Hit\", pos = 5, vel = 0.5 }]\n")
+	f.Add("[macros.In]\nparams = { k = \"int\", s = \"string\" }\nbody = { v = \"${k * 2}\", id = \"${s}_${k + 1}\" }\n[macros.Out]\nparams = { n = \"int\", side = \"string\" }\nbody = { a = { macro = \"In\", k = \"${n + 0}\", s = \"$side\" }, b = [{ macro = \"In\", each = { k = \"${range(n)}\" }, s = \"$side\" }], z = [\"$n\"] }\n[x]\ny = [{ macro = \"Out\", n = 2, side = \"l\" }, { a = { v = 4, id = \"r_3\" }, b = [], z = [2] }]\n")
+	f.Add("[macros.Row]\nparams = { name = \"string\", i = \"index\", gap = \"int\" }\ndefaults = { gap = 10 }\nbody = { name = \"$name\", i = \"$i\", at = \"${(i + 1) * gap}\" }\n[macros.Grid]\nparams = { names = \"array\" }\nbody = { rows = [{ macro = \"Row\", each = { name = \"$names\" } }] }\n[x]\ny = [{ macro = \"Grid\", names = [\"a\", \"b\"] }, { macro = \"Row\", name = \"c\", i = 2 }]\n")
+	f.Add("[macros.Leg]\nparams = { name = \"string\", i = \"index\", to = \"string\" }\nbody = { \"$name$i\" = { parent = \"Root\", to = \"$to\" } }\n[macros.Route]\nparams = { name = \"string\", legs = \"array\" }\nbody = { \"${name}Start\" = { to = \"${name}0\" }, expand = [{ macro = \"Leg\", name = \"$name\", each = { to = \"$legs\" } }], deep = { expand = { macro = \"Leg\", name = \"d\", to = \"$name\" } } }\n[states]\nHand = { deep = { own = 1 } }\n[[states.expand]]\nmacro = \"Route\"\nname = \"Hook\"\nlegs = [\"a\", \"b\"]\n[[expand]]\nmacro = \"Route\"\nname = \"states\"\nlegs = []\n")
 	f.Add(bank(2))
 	f.Fuzz(func(t *testing.T, src string) {
 		doc, err := toml.NewParser([]byte(src)).Parse()
