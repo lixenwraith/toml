@@ -509,41 +509,51 @@ func (c *compiler) text(s string) (node, bool, error) {
 	return node{op: opArg, slot: segs[0].slot}, false, nil
 }
 
-// parse splits a template into text and ${name} references; $$ is a literal $
+// parse splits a template into text and references, ${name} or $name, the
+// longest name that follows; $$ is a literal $
 func (c *compiler) parse(s string) ([]segment, error) {
 	var segs []segment
 	var lit strings.Builder
 	for i := 0; i < len(s); {
-		switch {
-		case s[i] != '$':
+		if s[i] != '$' {
 			lit.WriteByte(s[i])
 			i++
-		case strings.HasPrefix(s[i:], "$$"):
+			continue
+		}
+		if strings.HasPrefix(s[i:], "$$") {
 			lit.WriteByte('$')
 			i += 2
-		case strings.HasPrefix(s[i:], "${"):
-			end := strings.IndexByte(s[i:], '}')
-			if end < 0 {
+			continue
+		}
+		name, end := "", i+1
+		if strings.HasPrefix(s[i:], "${") {
+			closed := strings.IndexByte(s[i:], '}')
+			if closed < 0 {
 				return nil, errors.New("unterminated ${")
 			}
-			name := s[i+2 : i+end]
+			name, end = s[i+2:i+closed], i+closed+1
 			if !validName(name) {
-				return nil, fmt.Errorf("%s does not name a parameter", quote(s[i:i+end+1]))
+				return nil, fmt.Errorf("%s does not name a parameter", quote(s[i:end]))
 			}
-			slot, ok := c.m.slot(name)
-			if !ok {
-				return nil, fmt.Errorf("undeclared parameter %s", quote(name))
+		} else {
+			for end < len(s) && nameByte(s[end], end > i+1) {
+				end++
 			}
-			c.used |= 1 << slot
-			if lit.Len() > 0 {
-				segs = append(segs, segment{text: lit.String(), slot: -1})
-				lit.Reset()
+			if name = s[i+1 : end]; name == "" {
+				return nil, errors.New("a literal $ is written $$")
 			}
-			segs = append(segs, segment{slot: slot})
-			i += end + 1
-		default:
-			return nil, errors.New("a literal $ is written $$")
 		}
+		slot, ok := c.m.slot(name)
+		if !ok {
+			return nil, fmt.Errorf("undeclared parameter %s", quote(name))
+		}
+		c.used |= 1 << slot
+		if lit.Len() > 0 {
+			segs = append(segs, segment{text: lit.String(), slot: -1})
+			lit.Reset()
+		}
+		segs = append(segs, segment{slot: slot})
+		i = end
 	}
 	if lit.Len() > 0 || len(segs) == 0 {
 		segs = append(segs, segment{text: lit.String(), slot: -1})
@@ -3016,13 +3026,17 @@ func spell(s string) string {
 }
 
 func validName(s string) bool {
-	for i, c := range s {
-		letter := c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		if !letter && (i == 0 || c < '0' || c > '9') {
+	for i := range len(s) {
+		if !nameByte(s[i], i > 0) {
 			return false
 		}
 	}
 	return s != ""
+}
+
+// nameByte reports c may stand in a name: a letter or _, and past the first a digit
+func nameByte(c byte, later bool) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || later && c >= '0' && c <= '9'
 }
 
 func sortedKeys[V any](m map[string]V) []string {

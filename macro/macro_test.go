@@ -125,6 +125,27 @@ say = { action = "EmitEvent", event = "Message", payload = { message = "costs ${
 `)
 }
 
+// $name is ${name}: the longest name that follows the $, so braces part a name
+// from a letter, a digit or _ after it.
+func TestADollarNameIsItsBracedForm(t *testing.T) {
+	equal(t, expand(t, `
+[macros.M]
+params = { n = "int", side = "string", side_x = "string" }
+body = { whole = "$n", "$side-key" = "$side/$n.$$n", braced = "${side}_x", long = "$side_x" }
+[out]
+macro = "M"
+n = 3
+side = "l"
+side_x = "far"`), `
+[out]
+whole = 3
+l-key = "l/3.$n"
+braced = "l_x"
+long = "far"`)
+	refuse(t, "[macros.M]\nparams = { side = \"string\" }\nbody = \"$side_total\"\n", `undeclared parameter "side_total"`)
+	refuse(t, "[macros.M]\nbody = \"$5\"\n", `a literal $ is written $$`)
+}
+
 func TestMalformedMacrosAreRejected(t *testing.T) {
 	cases := []struct{ name, src, want string }{
 		{"unknown macro", `a = { macro = "Nope" }`, `unknown macro "Nope"`},

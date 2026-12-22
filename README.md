@@ -266,8 +266,10 @@ first no digit:
 - `base` and `with`, in place of `body`: the macro is written over another
   (below).
 
-Inside a body, `${name}` names a parameter, in a string or in a key. A string
-that is exactly one reference becomes the argument itself, of any type;
+Inside a body, `${name}` names a parameter, in a string or in a key, and
+`$name` is the same reference: the longest name that follows the `$`, so the
+braces stay where a letter, a digit or `_` comes after (`"${side}_total"`). A
+string that is exactly one reference becomes the argument itself, of any type;
 elsewhere the argument is spliced into the text and must be a string, an integer
 or a boolean. `$$` is a literal `$`; any other `$` in a body is an error. Only
 bodies are templates: an argument's own text is never scanned.
