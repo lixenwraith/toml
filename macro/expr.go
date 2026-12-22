@@ -275,7 +275,7 @@ func (p *exprParser) primary(depth int) (expr, error) {
 	case declared:
 		p.c.used |= 1 << slot
 		return p.term(expr{op: xArg, slot: slot}, nil)
-	case word == "true" || word == "false":
+	case p.c.literal(word):
 		return p.term(expr{op: xLit, val: word == "true"}, nil)
 	}
 	return expr{}, fmt.Errorf("undeclared parameter %s", quote(word))
@@ -479,10 +479,22 @@ func (x *expr) eval(s *scope) (any, error) {
 	case x.op == xIndex:
 		return elementOf(a, b)
 	case x.op >= xEq && x.op <= xGe:
-		c, err := compare(a, b, x.op == xEq || x.op == xNe)
+		c, err := s.compare(a, b, x.op == xEq || x.op == xNe)
 		return [...]bool{c == 0, c != 0, c < 0, c <= 0, c > 0, c >= 0}[x.op-xEq], err
 	}
 	return arith(x.op, a, b)
+}
+
+// compare is compare charged for the bytes two strings are read by
+func (s *scope) compare(a, b any, equality bool) (int, error) {
+	if as, ok := a.(string); ok {
+		if bs, ok := b.(string); ok && min(len(as), len(bs)) >= textUnit {
+			if err := s.spend(min(len(as), len(bs)) / textUnit); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return compare(a, b, equality)
 }
 
 // fieldOf is the value a table holds under name
@@ -680,7 +692,7 @@ func (x *expr) call(s *scope) (any, error) {
 		// makes the result one
 		float := false
 		for _, v := range vals[:len(x.args)] {
-			c, err := compare(v, a, false)
+			c, err := s.compare(v, a, false)
 			if err != nil {
 				return nil, err
 			}

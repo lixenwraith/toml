@@ -388,6 +388,18 @@ func TestCheckResolvesWhatBodiesInvoke(t *testing.T) {
 			t.Errorf("%s: got %v, want %q", c.name, err, c.want)
 		}
 	}
+	// A long way round is spelled no longer than an expansion would spell it
+	var ring strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&ring, "[macros.R%d]\nbody = { macro = \"R%d\" }\n", i, (i+1)%200)
+	}
+	var round Set
+	if _, err := round.Define(parse(t, ring.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := round.Check(); err == nil || len(err.Error()) > 512 || !strings.HasSuffix(err.Error(), " → ...") {
+		t.Errorf("a macro that reaches itself through 200: %v", err)
+	}
 	var s Set
 	if _, err := s.Define(parse(t, "[macros.M]\nbody = { macro = \"Later\" }\n")); err != nil || s.Check() == nil {
 		t.Fatalf("a body naming a macro the set lacks: %v", err)
@@ -514,6 +526,22 @@ func TestExpansionIsBounded(t *testing.T) {
 	} {
 		if _, err := ExpandDocument(parse(t, c.src)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+
+	// One invocation the argument of the next stands at one depth of the result,
+	// so a document's invocations nest no deeper than a result may
+	var pass Set
+	if _, err := pass.Define(parse(t, "[macros.I]\nparams = { a = \"any\" }\nbody = \"$a\"\n")); err != nil {
+		t.Fatal(err)
+	}
+	for n, fits := range map[int]bool{maxNesting: true, maxNesting + 1: false} {
+		var v any = int64(1)
+		for range n {
+			v = map[string]any{"macro": "I", "a": v}
+		}
+		if _, err := pass.Expand(map[string]any{"x": v}); (err == nil) != fits {
+			t.Errorf("%d invocations, each the argument of the next: %v", n, err)
 		}
 	}
 
@@ -1261,6 +1289,7 @@ func FuzzExpandDocument(f *testing.F) {
 	f.Add("[macros.M]\nparams = { n = \"int\", at = \"table\", xs = \"array\" }\ndefaults = { xs = [1, [2]] }\nbody = { a = \"${n * 2 + 1}\", \"k${n % 3}\" = \"${n > 1 ? 'big' : 'small'}\", b = \"${at.x}\", c = \"${xs[len(xs) - 1]}\", d = \"${(xs)}\", e = [{ macro = \"N\", each = { v = \"${range(n)}\" } }] }\n[macros.N]\nparams = { v = \"any\" }\nbody = \"t$v\"\n[[x]]\nmacro = \"M\"\nn = 3\nat = { x = [{}] }\n")
 	f.Add("[macros.Row]\nparams = { name = \"string\", i = \"index\", gap = \"int\" }\ndefaults = { gap = 10 }\nbody = { name = \"$name\", i = \"$i\", at = \"${(i + 1) * gap}\" }\n[macros.Grid]\nparams = { names = \"array\" }\nbody = { rows = [{ macro = \"Row\", each = { name = \"$names\" } }] }\n[x]\ny = [{ macro = \"Grid\", names = [\"a\", \"b\"] }, { macro = \"Row\", name = \"c\", i = 2 }]\n")
 	f.Add("[macros.Leg]\nparams = { name = \"string\", i = \"index\", to = \"string\" }\nbody = { \"$name$i\" = { parent = \"Root\", to = \"$to\" } }\n[macros.Route]\nparams = { name = \"string\", legs = \"array\" }\nbody = { \"${name}Start\" = { to = \"${name}0\" }, expand = [{ macro = \"Leg\", name = \"$name\", each = { to = \"$legs\" } }], deep = { expand = { macro = \"Leg\", name = \"d\", to = \"$name\" } } }\n[states]\nHand = { deep = { own = 1 } }\n[[states.expand]]\nmacro = \"Route\"\nname = \"Hook\"\nlegs = [\"a\", \"b\"]\n[[expand]]\nmacro = \"Route\"\nname = \"states\"\nlegs = []\n")
+	f.Add("[macros.Line]\nparams = { instr = \"string\", pos = \"array\", vel = \"float\" }\ndefaults = { vel = 0.5 }\norder = [\"pos\", \"instr\"]\ndocs = { pos = \"steps\", vel = \"how hard\" }\nbody = { instr = \"$instr\", pos = \"$pos\", loud = \"${vel > 0.6 ? true : false}\" }\n[macros.Lead]\nbase = \"Line\"\norder = [\"vel\"]\ndocs = { pos = \"lead steps\" }\nwith = { instr = \"lead\" }\n[x]\ny = [{ macro = \"Lead\", pos = [1], vel = 1 }]\n")
 	f.Add("[macros.D]\nparams = { a = \"array\", f = \"float\" }\ndefaults = { f = 1 }\nbody = [\"${(a)}\", \"${f / 2 < 1.0 ? a : a[0]}\", \"${min(f, 0x10, 1e2) - ord('a') % 7}\"]\n[x]\nv = { macro = \"D\", a = { macro = \"D\", a = [1.5] } }\n")
 	f.Fuzz(func(t *testing.T, src string) {
 		doc, err := toml.NewParser([]byte(src)).Parse()
@@ -1620,6 +1649,22 @@ event = [{ kind = "hit", vel = 1.0 }, { kind = "hit", pos = 4, vel = 0.5 }, { ki
 `, `
 [doc]
 event = [{ macro = "Hit", pos = 0 }, { macro = "Hit", pos = 4, vel = 0.5 }, { kind = "hit", pos = 4, vel = 0.5, pan = 0 }]
+`)
+	// A text that spells nothing is a zero too, so the shape folds as the
+	// expansion it came from does, and the fold of its expansion is the fold
+	folds(t, `
+[macros.In]
+params = { s = "string" }
+body = { tag = "$s", e = { d = true }, z = { b = [] } }
+[macros.Out]
+params = { w = "string" }
+body = { kind = "out", in = { macro = "In", s = "${w}${w}" }, w = "$w" }
+
+[doc]
+v = { in = { e = { d = true } }, kind = "out" }
+`, `
+[doc]
+v = { macro = "Out", w = "" }
 `)
 }
 

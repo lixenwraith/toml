@@ -1,6 +1,8 @@
 package macro
 
 import (
+	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -124,6 +126,18 @@ b = { macro = "K", vel = 3, n = -7, raw = 1.0 }
 [out]
 a = { half = 0.5, third = 2, rem = 1, as_written = 0, mixed = 7.5, least = 1.5, most = 1.0 }
 b = { half = 1.5, third = -2, rem = -1, as_written = 0.5, mixed = -6.5, least = -7.0, most = 1.0 }
+`)
+	// true and false are the booleans wherever an expression may stand, alone
+	// between braces too, but where a parameter has the name
+	equal(t, expand(t, `
+[macros.B]
+params = { "false" = "int" }
+body = { yes = "${true}", own = "${false}", not = "${!true || false > 1}" }
+[out]
+v = { macro = "B", "false" = 2 }
+`), `
+[out]
+v = { yes = true, own = 2, not = true }
 `)
 }
 
@@ -388,8 +402,36 @@ cell = { kind = "cell", x = 5 }
 }
 
 // A column a range gives is computed once an each and never built to be read:
-// a long run folds to its invocation well within the fold's bound.
+// a long run folds to its invocation well within the fold's bound, and one
+// shorter than the column, which is left as it is, is read once to find so.
 func TestALongRunOfAComputedColumnFoldsWithinItsBound(t *testing.T) {
+	var s Set
+	doc, err := s.Define(parse(t, `
+[macros.Tick]
+params = { i = "int" }
+body = { tick = true, beat = "${i % 4 + 1}" }
+[macros.Clock]
+params = { n = "int" }
+defaults = { n = 4096 }
+body = [{ macro = "Tick", each = { i = "${range(n)}" } }]
+[doc]
+c = [{ macro = "Clock", n = 4000 }]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, err := s.Expand(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folded, err := s.Fold(short)
+	if err != nil || strings.Contains(fmt.Sprint(folded), "macro:Clock") {
+		t.Fatalf("a run of 4000 short of a column of 4096: %.200v (%v)", folded, err)
+	}
+	if back, err := s.Expand(folded.(map[string]any)); err != nil || !covers(back, short) {
+		t.Fatalf("its fold does not expand back: %v", err)
+	}
+
 	folds(t, `
 [macros.Hit]
 params = { pos = "int", vel = "float" }
@@ -537,6 +579,24 @@ Solo0 = { parent = "Root", to = "z" }
 			t.Errorf("an origin reads element %d, %d above, %v; want %d, %d, %v", element, above, spread, c.element, c.above, c.spread)
 		}
 	}
+	// Where two invocations of one expand write into one table, each key under
+	// it is its own writer's: the deepest origin on a path says which
+	var two Set
+	rest, err = two.Define(parse(t, "[macros.A]\nbody = { t = { u = { a = 1 } } }\n[macros.B]\nbody = { t = { u = { b = 2 } } }\n[x]\nexpand = [{ macro = \"A\" }, { macro = \"B\" }]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, both, err := two.ExpandOrigin(nil, rest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := both.Key("x").Key("t").Key("u")
+	if element, above, ok := u.Expand(); !ok || element != 0 || above != 1 || u.Key("a") != nil {
+		t.Errorf("a table the first invocation wrote reads element %d, %d above, %v", element, above, ok)
+	}
+	if element, above, ok := u.Key("b").Expand(); !ok || element != 1 || above != 2 {
+		t.Errorf("a key the second merged into it reads element %d, %d above, %v", element, above, ok)
+	}
 	// A fold reads no expand back and writes none: the keys stay as they are
 	if folded, err := s.Fold(got); err != nil || !reflect.DeepEqual(folded, any(got)) {
 		t.Fatalf("the fold is %v (%v)", folded, err)
@@ -563,5 +623,73 @@ Solo0 = { parent = "Root", to = "z" }
 	}
 	if err := loose.Check(); err == nil || err.Error() != `macro "M": body.expand[0]: unknown macro "Nope"` {
 		t.Fatalf("Check of a body whose expand names no macro: %v", err)
+	}
+}
+
+// A parameter an each is binding from its elements is not held to its default
+// by a column computed under it: the fold leaves what it cannot settle.
+func TestAParameterAnEachBindsIsNotHeldToItsDefault(t *testing.T) {
+	folds(t, `
+[macros.B]
+params = { v = "int" }
+body = { b = "$v" }
+[macros.A]
+params = { a = "int", q = "array" }
+body = [{ a = "$a" }, { macro = "B", each = { v = "${q[0] > 0 ? q : q}" } }]
+[macros.R]
+params = { xs = "array" }
+defaults = { xs = [1, 2] }
+body = [{ macro = "A", each = { a = "${xs}" }, q = "${xs}" }]
+[doc]
+v = [{ macro = "R" }]
+`, `
+[doc]
+v = [{ a = 1 }, { b = 1 }, { b = 2 }, { a = 2 }, { b = 1 }, { b = 2 }]
+`)
+}
+
+// A text splices at most 64 references, refused as it is read, and what it
+// writes past 256 bytes is charged a value for each 256, as a comparison of two
+// strings is for what it reads: a long argument buys no more than its length.
+func TestATextIsBoundedInItsReferencesAndChargedForItsBytes(t *testing.T) {
+	for n, want := range map[int]string{maxRefs: "", maxRefs + 1: "more than 64 references in one text"} {
+		_, err := ExpandDocument(parse(t, "[macros.M]\nparams = { a = \"string\" }\nbody = \""+strings.Repeat("$a", n)+strings.Repeat(" @", 1<<14)+"\"\n"))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%d references: got %.120v, want %q", n, err, want)
+		}
+	}
+	long := strings.Repeat("k", 100<<10)
+	for _, c := range []struct{ name, body, arg, want string }{
+		{"a short text", `"$a-$a"`, "k", ""},
+		{"a long argument spliced", `"$a$a$a$a"`, long, "expansion exceeds 5000 values"},
+		{"a long key spelled", `{ "$a$a$a$a" = 1 }`, long, "expansion exceeds 5000 values"},
+		{"long strings compared", `"${a == a && a <= a && a != a || a < a}"`, long, "expansion exceeds 5000 values"},
+	} {
+		s := Set{MaxValues: 5000}
+		rest, err := s.Define(parse(t, "[macros.M]\nparams = { a = \"string\", i = \"index\" }\nbody = [\"$i\", "+c.body+"]\n[out]\nv = [{ macro = \"M\", a = \""+c.arg+"\", each = { i = [0, 1, 2, 3] } }]\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b Budget
+		b.Max = 5000
+		if _, err := s.ExpandIn(&b, rest); c.want == "" && (err != nil || b.Spent != 4*3) || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: got %.120v having spent %d, want %q", c.name, err, b.Spent, c.want)
+		}
+	}
+}
+
+// A float past what an int64 holds is no integer's value, on every machine:
+// what a conversion out of range gives is the machine's own.
+func TestAFloatPastAnInt64IsNoInteger(t *testing.T) {
+	for f, want := range map[float64]bool{0x1p63: false, -0x1p63: true, 0x1p62: true, 1.5: false, math.Inf(1): false, math.NaN(): false} {
+		if _, ok := whole(f); ok != want {
+			t.Errorf("whole(%v) is %v", f, ok)
+		}
+	}
+	if x, ok := take(kindInt, 0x1p63); ok || sameScalar(int64(math.MaxInt64), 0x1p63) || sameScalar(0x1p63, int64(math.MaxInt64)) {
+		t.Errorf("2^63 is taken for an integer: %v", x)
+	}
+	if !sameScalar(int64(math.MinInt64), -0x1p63) || !sameScalar(3.0, int64(3)) {
+		t.Error("an integer is not the float of exactly its value")
 	}
 }

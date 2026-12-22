@@ -456,7 +456,8 @@ elements one invocation spliced in or gave under `each` share, and `Invoked`
 says an invocation wrote the part, so nothing under it is the document's. For a
 key an `expand` wrote, `Expand` says which invocation: its place in the key's
 array, -1 where it stands there alone, and how many tables above the key's own
-the one holding `expand` is. A nil `Origin` is a part written as it stands. A
+the one holding `expand` is; a key another of them merged in below has an
+origin of its own, so the deepest on a path is the key's writer. A nil `Origin` is a part written as it stands. A
 fault found in a decoded result is so placed on what its author wrote:
 
 ```go
@@ -500,15 +501,19 @@ bound is an error:
   time, and a table or an array it gives is copied and charged as a placed
   argument is. A `range` is built only where an array is taken from it, its
   elements charged first: its length and its elements are read without it.
+  Text costs its length: a value more for each 256 bytes a text or a spelled
+  key writes, and for each 256 a comparison of two strings reads.
   `ExpandIn` spends a `Budget` in that budget's place: the documents
   expanded under one `Budget` share its `Max`, and its `Spent` is what they
   wrote. A loader whose files must be bounded together passes them one; a
   nil `Budget` is one of the call's own;
 - a result nested deeper than 1000 levels, which is what `Decode` and `Marshal`
-  take, and a document nested so before it expands;
+  take, and a document nested so before it expands, its invocations among
+  them, one the argument of the next;
 - a macro of more than 64 parameters, those a base leaves open among them;
-- an expression of more than 256 terms or nested deeper than 32, refused where
-  it passes the bound as it is read, and a `range` of more than 2^16 elements;
+- an expression of more than 256 terms or nested deeper than 32, and a text
+  or a key of more than 64 references, each refused where it passes the bound
+  as it is read, and a `range` of more than 2^16 elements;
 - more than 2^16 parameters left open by bases through one set: each costs its
   macro what a declared one does, and its document nothing.
 
