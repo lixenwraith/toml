@@ -240,19 +240,28 @@ doc, err := toml.NewParser(data).Parse()
 doc, err = macro.ExpandDocument(doc) // a document that defines its own macros
 err = toml.Decode(doc, &target)
 
-set := macro.NewSet()       // one set shared by several documents
-err = set.Define(library)   // takes library's [macros]; a name defined twice is an error
-doc, err = set.Expand(doc)  // doc defines none; its invocations use the set
+set := macro.NewSet()        // one set shared by several documents
+_, err = set.Define(library) // reads library's [macros]; a name defined twice is an error
+doc, err = set.Expand(doc)   // doc defines none; its invocations use the set
+
+var b macro.Budget           // one bound for a group of documents
+doc, err = set.ExpandIn(&b, doc)
+
+err = set.Check()            // what the set's bodies invoke resolves
+for _, m := range set.Macros() { // each macro's doc line, base and parameters
+    fmt.Println(m.Name, m.Doc)
+}
 ```
 
 A macro is data in the document, expanded on the parsed tree between `Parse`
 and `Decode`, so nothing downstream of decoding sees anything but plain tables.
-A macro is a `[macros.<Name>]` table:
+A macro is a `[macros.<Name>]` table, its name letters, digits and `_`, the
+first no digit:
 
 - `params`: parameter name to type: `int`, `float` (an integer is accepted),
   `bool`, `string`, `table`, `array` or `any`; `macro` and `each` are reserved.
 - `defaults`: values for optional parameters; every other parameter is required.
-- `doc`: one line for authors.
+- `doc`: one line for authors, which `Macros` returns.
 - `body`: any value: a table, an array, a string or a number.
 - `base` and `with`, in place of `body`: the macro is written over another
   (below).
@@ -300,9 +309,11 @@ instr = "lead"
 event = [{ macro = "Note", each = { pos = [0, 4, 8], deg = [0, 2, 4], vel = 0.8 } }]
 ```
 
-A default is checked as written and expands where it is used, so one that
-invokes is a `table` or `any` parameter's. A document built in Go may hold any
-integer or float type where the parser gives `int64` and `float64`.
+A default is checked as written, so one that invokes is a `table` or `any`
+parameter's. It expands when its parameter is used and is one value there, as
+the same invocation given as an argument is, checked again against the
+parameter's type; one that holds `each` is refused. A document built in Go may
+hold any integer or float type where the parser gives `int64` and `float64`.
 
 A macro that is one invocation of another is written over it: `base` names the
 other, `with` holds the arguments it fixes.
@@ -354,28 +365,63 @@ with = { pos = ["${beat}"], deg = ["${deg}"] }
   `body`. An open parameter left out is so passed its default, and one that
   invokes expands there.
 
-Definitions are checked when read: an unknown key, an unknown type, a default of
-the wrong type, a `${name}` naming no parameter and a `base` or `with` breaking
-a rule above are errors before any use. A body is read once, into the template
-every invocation instantiates, so an expansion costs what it reads and writes:
-the document, and the values it writes. Expansion is a pure function of the
-documents given, so equal bytes expand to equal trees.
+Definitions are checked when read: a name that is no identifier, an unknown
+key, an unknown type, a default of the wrong type, a `${name}` naming no
+parameter, a parameter the definition declares and no `${name}` of it names,
+and a `base` or `with` breaking a rule above are errors before any use. A body
+is read once, into the template every invocation instantiates, so an expansion
+costs what it reads and writes: the document, and the values it writes.
+Expansion is a pure function of the documents given, so equal bytes expand to
+equal trees.
+
+`ExpandOrigin` is `ExpandIn` that also returns an `Origin`: where the document
+wrote each part of the result. `Key` and `Element` walk it as a path walks the
+result. `Element` gives the index of the element the document wrote, which the
+elements one invocation spliced in or gave under `each` share, and `Invoked`
+says an invocation wrote the part, so nothing under it is the document's. A nil
+`Origin` is a part written as it stands. A fault found in a decoded result is so
+placed on what its author wrote:
+
+```go
+out, origin, err := set.ExpandOrigin(nil, doc) // nil: a budget of its own
+written, at := origin.Key("states").Key("A").Key("on_enter").Element(4)
+// written is on_enter's element as the document counts it; at.Invoked() says
+// an invocation stands there
+```
+
+`Check` judges a set every `Define` has been given: what its bodies and
+defaults invoke by a name written out. A macro the set lacks, an argument the
+macro does not take, one written out of the wrong type, a required one left
+out, `each` where no array holds it, and a macro that always reaches itself are
+errors there, where `Expand` reports them only for a document that reaches
+them. A name spelled from arguments is not judged.
+
+`Macros` lists a set's macros for a tool, in the order of their names: each
+`Macro` with its `doc` line and its base, each `Param` with its type, its
+default as written or that it is required, and whether its base left it open.
+What it returns is the caller's own.
 
 `Expand` does not modify its document, and its result shares no table or array
-with the document or the set: writing over a result reaches neither. Arrays
-come back as `[]any`, whatever form the parser gave them. `Expand` refuses a
-document holding `[macros]` that `Define` has not taken, so a file meant only
-to invoke cannot define. The zero `Set` is an empty one; a set is not for
-concurrent use.
+with the document or the set: writing over a result reaches neither. Arrays come
+back as `[]any`, whatever form the parser gave them. `Define` leaves its
+document as it was, keeps a copy of the `[macros]` it read, and returns the
+document without them, which shares the document's other values. That remainder
+is what `Expand` takes: it refuses a document still holding `[macros]`, so a
+file meant only to invoke cannot define. The zero `Set` is an empty one. Once
+defined a set is only read, so any number of goroutines may expand and fold
+through it; `Define` is not for concurrent use.
 
 A document may come from a peer, so every expansion is bounded, and passing a
 bound is an error:
 
 - a macro reached again through its own expansion, and invocations nested
   deeper than 32, a base being one;
-- `Set.MaxValues` values written through one set, `DefaultMaxValues` (2^18)
+- `Set.MaxValues` values written by one `Expand`, `DefaultMaxValues` (2^18)
   when zero: each value a body writes, a copied argument's or default's among
-  them, summed over every `Expand`, so a set's documents share one budget;
+  them. `ExpandIn` spends a `Budget` in that budget's place: the documents
+  expanded under one `Budget` share its `Max`, and its `Spent` is what they
+  wrote. A loader whose files must be bounded together passes them one; a
+  nil `Budget` is one of the call's own;
 - a result nested deeper than 1000 levels, which is what `Decode` and `Marshal`
   take, and a document nested so before it expands;
 - a macro of more than 64 parameters, those a base leaves open among them;
@@ -440,12 +486,12 @@ folded, err := set.Fold(value) // expands to value again
   `each` is read back.
 
 `Fold` does not modify its value, and its result shares no table or array with
-the value or the set; arrays come back as `[]any`. It spends none of the set's
-budget, and what it writes expands within `Set.MaxValues` through a set that
-has spent nothing. It refuses what `Expand` refuses, a value holding `[macros]`
-or nested deeper than 1000 levels, and it is bounded: a fold takes at most 64
-steps, a value read, compared or written, for each value of its input times
-each value the set's macros hold, and passing that is an error.
+the value or the set; arrays come back as `[]any`. It spends no caller's budget,
+and what it writes expands within `Set.MaxValues`. It refuses what `Expand`
+refuses, a value holding `[macros]` or nested deeper than 1000 levels, and it is
+bounded: a fold takes at most 64 steps, a value read, compared or written, for
+each value of its input times each value the set's macros hold, and passing that
+is an error.
 
 ## Deliberate subset and deviations
 

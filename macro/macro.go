@@ -23,7 +23,8 @@ const (
 	keyEach   = "each"
 )
 
-// DefaultMaxValues bounds the values the expansions through one Set write.
+// DefaultMaxValues bounds the values one Expand writes, or the expansions
+// under one Budget.
 const DefaultMaxValues = 1 << 18
 
 // Bounds no document can exceed: invocation nesting, the nesting of a result,
@@ -102,9 +103,11 @@ type param struct {
 // parameter's index is its slot in an invocation's arguments.
 type macro struct {
 	name     string
+	doc      string
 	names    []string // the parameters' names
 	params   []param
 	required uint64 // slots with no default
+	open     uint64 // slots its base left open
 	body     node   // over a base, the invocation of it that a body would write
 	part     string // body, or with over a base: the body's name in an error's path
 	base     string // the base's name
@@ -150,40 +153,95 @@ type segment struct {
 }
 
 // Set holds the macros a group of documents may invoke. The zero value is an
-// empty set; a set is not for concurrent use.
+// empty set. Once defined a set is only read: any number of goroutines may
+// expand and fold through it, but Define is not for concurrent use.
 type Set struct {
-	// MaxValues bounds the values every Expand through the set may write
-	// together; 0 means DefaultMaxValues
+	// MaxValues bounds the values one Expand may write, and what a Fold
+	// writes; 0 means DefaultMaxValues
 	MaxValues int
 	macros    map[string]*macro
-	spent     int
 	open      int // parameters its macros take from their bases
+}
+
+// Budget bounds the values the expansions given it write together. The zero
+// value bounds them at DefaultMaxValues.
+type Budget struct {
+	Max   int // the most they may write; 0 means DefaultMaxValues
+	Spent int // what they have written
 }
 
 func NewSet() *Set { return &Set{} }
 
+// Macro is one of a set's macros as a tool reads it: its doc line, the macro it
+// is written over, and its parameters in the order of their names.
+type Macro struct {
+	Name   string
+	Doc    string
+	Base   string
+	Params []Param
+}
+
+// Param is a parameter of a Macro. Default is the default as written, the
+// caller's own copy, and nil where the parameter is Required.
+type Param struct {
+	Name     string
+	Kind     string // int, float, bool, string, table, array or any
+	Default  any
+	Required bool
+	Open     bool // a parameter of the base that with left open
+}
+
+// Macros lists the set's macros in the order of their names.
+func (s *Set) Macros() []Macro {
+	out := make([]Macro, 0, len(s.macros))
+	for _, name := range sortedKeys(s.macros) {
+		m := s.macros[name]
+		sig := Macro{Name: name, Doc: m.doc, Base: m.base, Params: make([]Param, len(m.params))}
+		for slot, key := range m.names {
+			p := Param{Name: key, Kind: kindNames[m.params[slot].kind], Required: m.required>>slot&1 != 0, Open: m.open>>slot&1 != 0}
+			if !p.Required {
+				p.Default, _ = clone(m.params[slot].value)
+			}
+			sig.Params[slot] = p
+		}
+		out = append(out, sig)
+	}
+	return out
+}
+
 // ExpandDocument expands a document that defines its own macros.
 func ExpandDocument(doc map[string]any) (map[string]any, error) {
 	var s Set
-	if err := s.Define(doc); err != nil {
+	rest, err := s.Define(doc)
+	if err != nil {
 		return nil, err
 	}
-	return s.Expand(doc)
+	return s.Expand(rest)
 }
 
-// Define moves doc's [macros] into the set, which keeps them. A name defined
-// twice is an error across documents too, so a library cannot silently shadow
-// its user. A base is one of doc's macros, in any order of names, or one the
-// set holds already.
-func (s *Set) Define(doc map[string]any) error {
+// Define reads doc's [macros] into the set and returns doc without them. doc
+// is not modified and the set keeps a copy, so the two share nothing. A name
+// defined twice is an error across documents too, so a library cannot silently
+// shadow its user. A base is one of doc's macros, in any order of names, or one
+// the set holds already.
+func (s *Set) Define(doc map[string]any) (map[string]any, error) {
 	raw, ok := doc[keyMacros]
 	if !ok {
-		return nil
+		return doc, nil
 	}
-	delete(doc, keyMacros)
-	table, ok := raw.(map[string]any)
+	rest := make(map[string]any, len(doc)-1)
+	for k, v := range doc {
+		if k != keyMacros {
+			rest[k] = v
+		}
+	}
+	held, err := copied(raw, 0)
+	if err != nil {
+		return nil, fmt.Errorf("macros: %w", err)
+	}
+	table, ok := held.(map[string]any)
 	if !ok {
-		return errors.New("macros must be a table")
+		return nil, errors.New("macros must be a table")
 	}
 	if s.macros == nil {
 		s.macros = make(map[string]*macro)
@@ -191,12 +249,15 @@ func (s *Set) Define(doc map[string]any) error {
 	names := sortedKeys(table)
 	waiting := map[string]*macro{} // those over a base, until it is built
 	for _, name := range names {
+		if !validName(name) {
+			return nil, fmt.Errorf("macro %s: not a usable name", quote(name))
+		}
 		if _, dup := s.macros[name]; dup {
-			return fmt.Errorf("macro %s is defined twice", quote(name))
+			return nil, fmt.Errorf("macro %s is defined twice", quote(name))
 		}
 		m, err := define(name, table[name])
 		if err != nil {
-			return fmt.Errorf("macro %s: %w", quote(name), err)
+			return nil, fmt.Errorf("macro %s: %w", quote(name), err)
 		}
 		if m.part == "with" {
 			waiting[name] = m
@@ -216,24 +277,24 @@ func (s *Set) Define(doc map[string]any) error {
 		for _, m := range slices.Backward(chain) {
 			base := s.macros[m.base]
 			if _, here := table[m.base]; base == nil && here {
-				return fmt.Errorf("macro %s is its own base through %s", quote(m.base), quote(m.name))
+				return nil, fmt.Errorf("macro %s is its own base through %s", quote(m.base), quote(m.name))
 			} else if base == nil {
-				return fmt.Errorf("macro %s: unknown base %s", quote(m.name), quote(m.base))
+				return nil, fmt.Errorf("macro %s: unknown base %s", quote(m.name), quote(m.base))
 			}
 			def := table[m.name].(map[string]any)
 			if err := m.build(def, base); err != nil {
-				return fmt.Errorf("macro %s: %w", quote(m.name), err)
+				return nil, fmt.Errorf("macro %s: %w", quote(m.name), err)
 			}
 			with, _ := def["with"].(map[string]any)
 			open := len(base.names) - len(with)
 			if open > maxOpen-s.open {
-				return fmt.Errorf("macro %s: bases leave more than %d parameters open", quote(m.name), maxOpen)
+				return nil, fmt.Errorf("macro %s: bases leave more than %d parameters open", quote(m.name), maxOpen)
 			}
 			s.open += open
 			s.macros[m.name] = m
 		}
 	}
-	return nil
+	return rest, nil
 }
 
 // define reads a definition. One over a base comes back unbuilt: its
@@ -248,13 +309,14 @@ func define(name string, raw any) (*macro, error) {
 			return nil, fmt.Errorf("unknown key %s", quote(key))
 		}
 	}
-	if _, ok := def["doc"].(string); def["doc"] != nil && !ok {
+	doc, ok := def["doc"].(string)
+	if def["doc"] != nil && !ok {
 		return nil, errors.New("doc must be a string")
 	}
 	_, body := def["body"]
 	base, over := def["base"]
 	_, with := def["with"]
-	m := &macro{name: name, part: "body"}
+	m := &macro{name: name, doc: doc, part: "body"}
 	switch {
 	case body && over:
 		return nil, errors.New("body and base are both given")
@@ -320,6 +382,9 @@ func (m *macro) build(def map[string]any, base *macro) error {
 			return fmt.Errorf("default for %s: want %s, got %s", quote(key), kindNames[p.kind], kindName(defaults[key]))
 		}
 		n, _, err := c.compile(defaults[key], 0)
+		if err == nil && n.op == opInvoke && len(n.elems) > 1 {
+			err = errEachValue // a default is one value wherever it is used
+		}
 		if err != nil {
 			return at(at(err, key), "defaults")
 		}
@@ -331,8 +396,10 @@ func (m *macro) build(def map[string]any, base *macro) error {
 	c.template = true
 	if base == nil {
 		n, _, err := c.compile(def["body"], 0)
-		m.body = n
-		return at(err, "body")
+		if m.body = n; err != nil {
+			return at(err, "body")
+		}
+		return c.unused(params)
 	}
 	m.body = node{op: opInvoke, elems: []node{{op: opValue, value: base.name, size: 1}}, fields: make([]field, len(base.names))}
 	for slot, key := range base.names {
@@ -354,6 +421,16 @@ func (m *macro) build(def map[string]any, base *macro) error {
 			return at(in(fmt.Errorf("argument %s: want %s, got %s", quote(key), kindNames[k], kindName(v)), base.name), "with")
 		}
 		f.node = n
+	}
+	return c.unused(params)
+}
+
+// unused refuses a parameter a definition declares and no template of it names
+func (c *compiler) unused(declared map[string]any) error {
+	for _, key := range sortedKeys(declared) {
+		if slot, _ := c.m.slot(key); c.used>>slot&1 == 0 {
+			return fmt.Errorf("parameter %s is never used", quote(key))
+		}
 	}
 	return nil
 }
@@ -379,16 +456,16 @@ func (m *macro) adopt(base *macro, with map[string]any) error {
 		return fmt.Errorf("more than %d parameters", maxParams)
 	}
 	slices.Sort(names)
-	params, required := make([]param, len(names)), uint64(0)
+	params, required, left := make([]param, len(names)), uint64(0), uint64(0)
 	for slot, key := range names {
 		if own, declared := m.slot(key); declared {
 			params[slot], required = m.params[own], required|1<<slot
 		} else {
 			open, _ := base.slot(key)
-			params[slot], required = base.params[open], required|(base.required>>open&1)<<slot
+			params[slot], required, left = base.params[open], required|(base.required>>open&1)<<slot, left|1<<slot
 		}
 	}
-	m.names, m.params, m.required = names, params, required
+	m.names, m.params, m.required, m.open = names, params, required, left
 	return nil
 }
 
@@ -397,6 +474,7 @@ func (m *macro) adopt(base *macro, with map[string]any) error {
 type compiler struct {
 	m        *macro
 	template bool
+	used     uint64 // the slots a template names
 }
 
 // compile reads v. plain reports a node that is v as written, so that the value
@@ -412,12 +490,6 @@ func (c *compiler) compile(v any, depth int) (n node, plain bool, err error) {
 		}
 	case map[string]any:
 		return c.table(v, depth, false)
-	case []map[string]any:
-		list := make([]any, len(v))
-		for i, t := range v {
-			list[i] = t
-		}
-		return c.array(list, depth)
 	case []any:
 		return c.array(v, depth)
 	}
@@ -462,6 +534,7 @@ func (c *compiler) parse(s string) ([]segment, error) {
 			if !ok {
 				return nil, fmt.Errorf("undeclared parameter %s", quote(name))
 			}
+			c.used |= 1 << slot
 			if lit.Len() > 0 {
 				segs = append(segs, segment{text: lit.String(), slot: -1})
 				lit.Reset()
@@ -511,9 +584,6 @@ func (c *compiler) table(t map[string]any, depth int, keep bool) (node, bool, er
 		if err != nil {
 			return n, false, at(err, k)
 		}
-		if f.node.op == opStatic {
-			t[k] = f.node.value // an array of tables now reads as an array
-		}
 		if !(plain && same) && n.fields == nil {
 			n.fields = make([]field, len(keys))
 			for j, prev := range keys[:i] {
@@ -558,9 +628,6 @@ func (c *compiler) array(a []any, depth int) (node, bool, error) {
 		sub, plain, err := c.compile(el, depth+1)
 		if err != nil {
 			return n, false, atIndex(err, i)
-		}
-		if sub.op == opStatic {
-			a[i] = sub.value
 		}
 		if !plain && n.elems == nil {
 			n.elems = make([]node, len(a))
@@ -609,16 +676,254 @@ func measure(v any) (size, height int) {
 	return size, height + 1
 }
 
-// Expand returns doc with every invocation replaced. doc is not modified, and
-// the result shares no table or array with it or with the set. Arrays come back
-// as []any, whatever form the parser gave them.
+// Check reports the first invocation a body or a default writes that cannot
+// expand as written: a macro the set lacks, an argument it does not take, one
+// written out of the wrong type or a required one left out, each as a value,
+// or a macro that always reaches itself. A name spelled from arguments is not
+// judged, so Check is for a set every Define has been given.
+func (s *Set) Check() error {
+	names := sortedKeys(s.macros)
+	for _, name := range names {
+		m := s.macros[name]
+		err := at(s.check(&m.body, false), m.part)
+		for slot := 0; slot < len(m.params) && err == nil; slot++ {
+			if m.open>>slot&1 == 0 {
+				err = at(at(s.check(&m.params[slot].def, false), m.names[slot]), "defaults")
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("macro %s: %w", quote(name), err)
+		}
+	}
+	// A macro whose body invokes it again by name, each aside, never expands
+	state := make(map[string]int8, len(names))
+	var chain []string
+	var visit func(name string) error
+	visit = func(name string) error {
+		switch state[name] {
+		case 1:
+			from := slices.Index(chain, name)
+			spelled := make([]string, 0, len(chain)-from)
+			for _, link := range chain[from:] {
+				spelled = append(spelled, spell(link))
+			}
+			return fmt.Errorf("macro %s invokes itself through %s", quote(name), strings.Join(spelled, " → "))
+		case 2:
+			return nil
+		}
+		state[name], chain = 1, append(chain, name)
+		for _, next := range s.macros[name].body.invoked(nil) {
+			if s.macros[next] != nil {
+				if err := visit(next); err != nil {
+					return err
+				}
+			}
+		}
+		state[name], chain = 2, chain[:len(chain)-1]
+		return nil
+	}
+	for _, name := range names {
+		if err := visit(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// check judges the invocations under n, an array's element where element is set
+func (s *Set) check(n *node, element bool) error {
+	switch n.op {
+	case opArray:
+		for i := range n.elems {
+			if err := s.check(&n.elems[i], true); err != nil {
+				return atIndex(err, i)
+			}
+		}
+	case opTable:
+		for i := range n.fields {
+			if err := s.check(&n.fields[i].node, false); err != nil {
+				return at(err, n.fields[i].key)
+			}
+		}
+	case opInvoke:
+		return s.checkInvoke(n, element)
+	}
+	return nil
+}
+
+func (s *Set) checkInvoke(n *node, element bool) error {
+	if len(n.elems) > 1 && !element {
+		return errEachValue
+	}
+	var m *macro
+	if name := &n.elems[0]; name.op == opValue {
+		text, ok := name.value.(string)
+		if !ok {
+			return errors.New("macro name must be a string")
+		}
+		if m = s.macros[text]; m == nil {
+			return fmt.Errorf("unknown macro %s", quote(text))
+		}
+	}
+	given, settled := uint64(0), m != nil
+	for i := range n.fields {
+		f := &n.fields[i]
+		if m != nil {
+			slot, ok := m.slot(f.key)
+			if !ok {
+				return in(fmt.Errorf("unknown argument %s", quote(f.key)), m.name)
+			}
+			if k := m.params[slot].kind; (f.node.op == opValue || f.node.op == opStatic) && !k.holds(f.node.value) {
+				return in(fmt.Errorf("argument %s: want %s, got %s", quote(f.key), kindNames[k], kindName(f.node.value)), m.name)
+			}
+			given |= 1 << slot
+		}
+		if err := s.check(&f.node, false); err != nil {
+			return at(err, f.key)
+		}
+	}
+	if len(n.elems) > 1 {
+		each := &n.elems[1]
+		if settled = settled && each.op == opTable && !each.dynamic; settled {
+			for i := range each.fields {
+				slot, ok := m.slot(each.fields[i].key)
+				switch {
+				case !ok:
+					return in(fmt.Errorf("each: unknown argument %s", quote(each.fields[i].key)), m.name)
+				case given>>slot&1 != 0:
+					return in(fmt.Errorf("each: argument %s is also given directly", quote(each.fields[i].key)), m.name)
+				}
+				given |= 1 << slot
+			}
+		}
+		if err := s.check(each, false); err != nil {
+			return at(err, keyEach)
+		}
+	}
+	if settled && m.required&^given != 0 {
+		name := m.names[bits.TrailingZeros64(m.required&^given)]
+		return in(fmt.Errorf("missing argument %s", quote(name)), m.name)
+	}
+	return nil
+}
+
+// invoked adds the macros n invokes by a name written out, each aside
+func (n *node) invoked(names []string) []string {
+	if n.op == opInvoke && len(n.elems) == 1 && n.elems[0].op == opValue {
+		if text, ok := n.elems[0].value.(string); ok {
+			names = append(names, text)
+		}
+	}
+	for i := range n.elems {
+		if n.op != opInvoke || i > 0 {
+			names = n.elems[i].invoked(names)
+		}
+	}
+	for i := range n.fields {
+		names = n.fields[i].node.invoked(names)
+	}
+	return names
+}
+
+// Expand returns doc with every invocation replaced, under a budget of its own
+// of MaxValues. doc is not modified, and the result shares no table or array
+// with it or with the set. Arrays come back as []any, whatever form the parser
+// gave them.
 func (s *Set) Expand(doc map[string]any) (map[string]any, error) {
+	return s.expand(nil, doc, nil)
+}
+
+// ExpandIn is Expand under b in place of a budget of the call's own: the
+// documents expanded under one Budget are bounded together, and its Spent is
+// what they wrote. A nil b is a budget of the call's own.
+func (s *Set) ExpandIn(b *Budget, doc map[string]any) (map[string]any, error) {
+	return s.expand(b, doc, nil)
+}
+
+// ExpandOrigin is ExpandIn that also returns where doc wrote each part of the
+// result: nil where it wrote all of it as it stands.
+func (s *Set) ExpandOrigin(b *Budget, doc map[string]any) (map[string]any, *Origin, error) {
+	o := &Origin{}
+	out, err := s.expand(b, doc, o)
+	if err != nil || !o.traced() {
+		o = nil
+	}
+	return out, o, err
+}
+
+// Origin is where a document wrote a table or an array of its expansion. A nil
+// Origin is a part the document wrote as it stands.
+type Origin struct {
+	invoked bool
+	keys    map[string]*Origin // a table's values with an invocation in or under them
+	spans   []span             // an array's written elements, where one of them invokes
+}
+
+// span is a written element of an array: the elements it gave the result, and
+// its origin where an invocation stands in it or under it
+type span struct {
+	n  int
+	of *Origin
+}
+
+var byInvocation = &Origin{invoked: true}
+
+// Key is the origin of the value o's table holds under key.
+func (o *Origin) Key(key string) *Origin {
+	if o == nil {
+		return nil
+	}
+	return o.keys[key]
+}
+
+// Element is the origin of element i of o's array, and the index of the element
+// the document wrote it as: one invocation's elements share theirs.
+func (o *Origin) Element(i int) (written int, of *Origin) {
+	if o == nil || o.spans == nil {
+		return i, nil
+	}
+	for j, s := range o.spans {
+		if i < s.n {
+			return j, s.of
+		}
+		i -= s.n
+	}
+	return len(o.spans) + i, nil
+}
+
+// Invoked reports that an invocation wrote o's part of the result, so nothing
+// under it is the document's.
+func (o *Origin) Invoked() bool { return o != nil && o.invoked }
+
+// under is an origin for a value under o's part, nil where none is kept
+func (o *Origin) under() *Origin {
+	if o == nil {
+		return nil
+	}
+	return &Origin{}
+}
+
+func (o *Origin) traced() bool {
+	return o != nil && (o.invoked || o.keys != nil || o.spans != nil)
+}
+
+// settle drops the spans of an array no element of which invokes
+func (o *Origin) settle() {
+	if o != nil && !slices.ContainsFunc(o.spans, func(s span) bool { return s.of != nil }) {
+		o.spans = nil
+	}
+}
+
+func (s *Set) expand(b *Budget, doc map[string]any, o *Origin) (map[string]any, error) {
 	if _, ok := doc[keyMacros]; ok {
 		return nil, errDefinitions
 	}
-	e := expander{set: s, limit: cmp.Or(s.MaxValues, DefaultMaxValues)}
-	out, _, err := e.walk(doc, 0)
-	if err != nil {
+	if b == nil {
+		b = &Budget{Max: s.MaxValues}
+	}
+	e := expander{set: s, limit: cmp.Or(b.Max, DefaultMaxValues), spent: b.Spent}
+	out, _, err := e.walk(doc, 0, o)
+	if b.Spent = e.spent; err != nil {
 		if _, ok := err.(*pathError); !ok {
 			err = &pathError{err: err}
 		}
@@ -634,6 +939,7 @@ func (s *Set) Expand(doc map[string]any) (map[string]any, error) {
 type expander struct {
 	set   *Set
 	limit int
+	spent int      // of its budget
 	stack []string // macros being expanded, outermost first
 	args  []arg    // the arguments of the invocations being expanded, a call each
 	keys  []string // the sorted keys of the tables being read, a run each
@@ -656,11 +962,11 @@ type call struct {
 }
 
 func (e *expander) spend(n int) error {
-	if n > e.limit-e.set.spent {
-		e.set.spent = max(e.set.spent, e.limit)
+	if n > e.limit-e.spent {
+		e.spent = max(e.spent, e.limit)
 		return fmt.Errorf("expansion exceeds %d values", e.limit)
 	}
-	e.set.spent += n
+	e.spent += n
 	return nil
 }
 
@@ -676,11 +982,15 @@ func (e *expander) sorted(t map[string]any) int {
 }
 
 // walk copies v, a value of a document, for depth d of the result, with every
-// invocation in it expanded; h is the copy's nesting
-func (e *expander) walk(v any, d int) (out any, h int, err error) {
+// invocation in it expanded; h is the copy's nesting. o, where it is asked
+// for, takes where v wrote what.
+func (e *expander) walk(v any, d int, o *Origin) (out any, h int, err error) {
 	switch v := v.(type) {
 	case map[string]any:
 		if _, ok := v[keyInvoke]; ok {
+			if o != nil {
+				o.invoked = true
+			}
 			return e.invokeRaw(v, d, false, nil)
 		}
 		if d >= maxNesting {
@@ -690,11 +1000,17 @@ func (e *expander) walk(v any, d int) (out any, h int, err error) {
 		base := e.sorted(v)
 		for i := base; i < base+len(v); i++ {
 			k := e.keys[i]
-			x, xh, err := e.walk(v[k], d+1)
+			under := o.under()
+			x, xh, err := e.walk(v[k], d+1, under)
 			if err != nil {
 				return nil, 0, at(err, k)
 			}
-			out[k], h = x, max(h, xh)
+			if out[k], h = x, max(h, xh); under.traced() {
+				if o.keys == nil {
+					o.keys = map[string]*Origin{}
+				}
+				o.keys[k] = under
+			}
 		}
 		e.keys = e.keys[:base]
 		return out, h + 1, nil
@@ -704,10 +1020,11 @@ func (e *expander) walk(v any, d int) (out any, h int, err error) {
 		}
 		out := make([]any, 0, len(v))
 		for i, el := range v {
-			if out, h, err = e.element(el, i, d, out, h); err != nil {
+			if out, h, err = e.element(el, i, d, out, h, o); err != nil {
 				return nil, 0, err
 			}
 		}
+		o.settle()
 		return out, h + 1, nil
 	case []map[string]any:
 		if d >= maxNesting {
@@ -715,25 +1032,38 @@ func (e *expander) walk(v any, d int) (out any, h int, err error) {
 		}
 		out := make([]any, 0, len(v))
 		for i, el := range v {
-			if out, h, err = e.element(el, i, d, out, h); err != nil {
+			if out, h, err = e.element(el, i, d, out, h, o); err != nil {
 				return nil, 0, err
 			}
 		}
+		o.settle()
 		return out, h + 1, nil
 	}
 	return v, 0, nil
 }
 
 // element appends an array's element i to out, expanded: an invocation's
-// results, an array among them spliced in, or the element itself
-func (e *expander) element(el any, i, d int, out []any, h int) ([]any, int, error) {
+// results, an array among them spliced in, or the element itself. o takes the
+// span of the result it gave.
+func (e *expander) element(el any, i, d int, out []any, h int, o *Origin) ([]any, int, error) {
 	if t, ok := el.(map[string]any); ok {
 		if _, ok := t[keyInvoke]; ok {
+			before := len(out)
 			_, xh, err := e.invokeRaw(t, d+1, false, &out)
+			if o != nil {
+				o.spans = append(o.spans, span{len(out) - before, byInvocation})
+			}
 			return out, max(h, xh), atIndex(err, i)
 		}
 	}
-	x, xh, err := e.walk(el, d+1)
+	under := o.under()
+	x, xh, err := e.walk(el, d+1, under)
+	if o != nil {
+		if !under.traced() {
+			under = nil
+		}
+		o.spans = append(o.spans, span{1, under})
+	}
 	return append(out, x), max(h, xh), atIndex(err, i)
 }
 
@@ -792,7 +1122,7 @@ func (e *expander) invokeRaw(inv map[string]any, d int, expanded bool, dst *[]an
 		v, h := inv[k], 0
 		if expanded {
 			_, h = measure(v)
-		} else if v, h, err = e.walk(v, d); err != nil {
+		} else if v, h, err = e.walk(v, d, nil); err != nil {
 			return nil, 0, at(err, k)
 		}
 		if err := e.put(&c, slot, v, h); err != nil {
@@ -804,7 +1134,7 @@ func (e *expander) invokeRaw(inv map[string]any, d int, expanded bool, dst *[]an
 		h := 0
 		if expanded {
 			_, h = measure(lists)
-		} else if lists, h, err = e.walk(lists, d); err != nil {
+		} else if lists, h, err = e.walk(lists, d, nil); err != nil {
 			return nil, 0, at(err, keyEach)
 		}
 		if err := e.lists(&c, lists, h); err != nil {
@@ -1002,10 +1332,14 @@ func (e *expander) use(c *call, slot, d int, place bool) (v any, h int, err erro
 	if c.given&(1<<slot) != 0 {
 		a := e.args[c.base+slot]
 		v, h = a.v, a.h
-	} else if def := &c.m.params[slot].def; def.op == opValue || def.op == opStatic {
-		v, h = def.value, def.height
+	} else if p := &c.m.params[slot]; p.def.op == opValue || p.def.op == opStatic {
+		v, h = p.def.value, p.def.height
 	} else {
-		return e.inst(def, nil, d) // a default that invokes, expanded for this use
+		// A default that invokes is expanded for this use, to one value
+		if v, h, err = e.inst(&p.def, nil, d); err == nil && !p.kind.holds(v) {
+			err = fmt.Errorf("default for %s: want %s, got %s", quote(c.m.names[slot]), kindNames[p.kind], kindName(v))
+		}
+		return v, h, err
 	}
 	if !place {
 		return v, h, nil
@@ -1072,9 +1406,6 @@ func (e *expander) instArray(n *node, c *call, d int) (any, int, error) {
 		switch el := &n.elems[i]; {
 		case el.op == opInvoke:
 			_, xh, err = e.invokeNode(el, c, d+1, &out)
-		case el.op == opArg && c.given&(1<<el.slot) == 0 && c.m.params[el.slot].def.op == opInvoke:
-			// A default that invokes expands where it is used, here as an element
-			_, xh, err = e.invokeNode(&c.m.params[el.slot].def, nil, d+1, &out)
 		case el.op == opTable && el.dynamic:
 			var t map[string]any
 			if t, xh, err = e.instTable(el, c, d+1); err != nil {
@@ -1158,6 +1489,42 @@ func (e *expander) text(segs []segment, c *call) (string, error) {
 		}
 	}
 	return b.String(), nil
+}
+
+// copied is clone for a tree no bound has been checked on: it refuses one
+// nested past what a result may be
+func copied(v any, d int) (any, error) {
+	if d > maxNesting {
+		return nil, errNesting
+	}
+	var err error
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, x := range v {
+			if out[k], err = copied(x, d+1); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(v))
+		for i, x := range v {
+			if out[i], err = copied(x, d+1); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	case []map[string]any:
+		out := make([]any, len(v))
+		for i, x := range v {
+			if out[i], err = copied(x, d+1); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	return v, nil
 }
 
 // clone copies v, arrays as []any, and counts the values in it
@@ -1245,7 +1612,6 @@ var (
 // given by the node an invocation or a default wrote, read in its own frame
 type slot struct {
 	state uint8
-	def   bool // given by the parameter's default
 	val   any
 	node  *node
 	in    frame
@@ -1266,8 +1632,8 @@ type frame struct {
 }
 
 type folder struct {
-	own     Set // the set's macros under a budget of the fold's own
-	exp     expander
+	set     *Set
+	exp     expander // spends a budget of the fold's own
 	tables  []shape  // by name: the macros a table may be an invocation of
 	splices []*macro // those whose expansion an array takes element by element
 	next    []int    // where in an array each of splices is tried next
@@ -1308,8 +1674,8 @@ func (s *Set) Fold(v any) (any, error) {
 			return nil, errDefinitions
 		}
 	}
-	f := folder{own: Set{MaxValues: s.MaxValues, macros: s.macros}}
-	f.exp.set = &f.own
+	f := folder{set: s}
+	f.exp.set = s
 	if err := f.tally(v, 0); err != nil {
 		return nil, err
 	}
@@ -1578,7 +1944,7 @@ func (f *folder) found(fr frame, most, to int, flat bool) {
 	for i := range m.params {
 		s, v := f.slots[fr.base+i], any(left)
 		switch required := m.required>>i&1 != 0; {
-		case s.state != free && (required || !f.defaulted(&m.params[i], s.val, s.state == bound)):
+		case s.state != free && (required || !f.match(&m.params[i].def, frame{}, s.val, s.state == bound)):
 			v = s.val
 		case s.state == free && required:
 			v = zero(m.params[i].kind)
@@ -1601,16 +1967,6 @@ func (f *folder) found(fr frame, most, to int, flat bool) {
 	}
 	c.args = f.args[at:]
 	f.fits = append(f.fits, c)
-}
-
-// defaulted reports v is what leaving the argument out gives, or with here
-// false that any zero is. An array is not where the default invokes: as an
-// array's element that would be spliced.
-func (f *folder) defaulted(p *param, v any, here bool) bool {
-	if a, ok := v.(*part); ok && !a.table && p.def.op == opInvoke {
-		return false
-	}
-	return f.match(&p.def, frame{}, v, here)
 }
 
 // choose takes the fit found for p, or for its elements from pos, that saves
@@ -1662,16 +2018,16 @@ func (f *folder) holds(v, x any, kids []any, d int) bool {
 		return false
 	}
 	e := &f.exp
-	e.limit = min(cmp.Or(f.own.MaxValues, DefaultMaxValues), f.limit-f.steps)
-	e.stack, e.args, e.keys, f.own.spent = e.stack[:0], e.args[:0], e.keys[:0], 0
+	e.limit = min(cmp.Or(f.set.MaxValues, DefaultMaxValues), f.limit-f.steps)
+	e.stack, e.args, e.keys, e.spent = e.stack[:0], e.args[:0], e.keys[:0], 0
 	var out any
 	var err error
 	if kids == nil {
-		out, _, err = e.walk(v, d)
-	} else if out, _, err = e.element(v, 0, d, nil, 0); err == nil && len(out.([]any)) != len(kids) {
+		out, _, err = e.walk(v, d, nil)
+	} else if out, _, err = e.element(v, 0, d, nil, 0, nil); err == nil && len(out.([]any)) != len(kids) {
 		err = errEach
 	}
-	if f.steps += f.own.spent; err != nil || !f.step() {
+	if f.steps += e.spent; err != nil || !f.step() {
 		return false
 	}
 	if kids == nil {
@@ -1746,7 +2102,7 @@ func (f *folder) leave(fr frame) {
 // name is spelled from arguments, which is left alone.
 func (f *folder) invoke(n *node, fr frame) (frame, bool) {
 	name, _ := n.elems[0].value.(string)
-	m := f.own.macros[name]
+	m := f.set.macros[name]
 	if n.elems[0].op != opValue || m == nil || f.depth >= maxDepth {
 		return frame{}, false
 	}
@@ -1773,7 +2129,7 @@ func (f *folder) defaults(in frame, each uint64) bool {
 			if in.m.required>>i&1 != 0 {
 				return false
 			}
-			*s = slot{state: given, def: true, node: &in.m.params[i].def}
+			*s = slot{state: given, node: &in.m.params[i].def}
 		}
 	}
 	return true
@@ -2091,10 +2447,6 @@ func (f *folder) elements(n *node, fr frame, kids []any, pos, end int) (int, boo
 		el, in, ok := &n.elems[i], fr, false
 		if el.op != opInvoke {
 			rest--
-		}
-		// A default that invokes expands where it is used, here as an element
-		if s := f.slots; el.op == opArg && s[fr.base+el.slot].def && s[fr.base+el.slot].node.op == opInvoke {
-			el, in = s[fr.base+el.slot].node, frame{}
 		}
 		switch {
 		case el.op == opInvoke:
