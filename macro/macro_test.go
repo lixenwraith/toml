@@ -317,6 +317,52 @@ with = { follow = false, pos = ["${at}"] }
 	}
 }
 
+// A form lists a macro's parameters in the places order gives them, those it
+// leaves out after by name, each under the line docs gives it; a parameter its
+// base left open keeps the base's line until the macro gives another.
+func TestAParameterHasAPlaceAndALineOfItsOwn(t *testing.T) {
+	const line = `
+[macros.Line]
+params = { instr = "string", pos = "array", vel = "float", follow = "bool" }
+defaults = { vel = 0.5, follow = true }
+order = ["pos", "instr"]
+docs = { pos = "Steps the notes start on", vel = "How hard, 0 to 1" }
+body = { instr = "$instr", follow_chord = "$follow", pos = "$pos", vel = "$vel" }
+`
+	var s Set
+	if _, err := s.Define(parse(t, line+`
+[macros.Lead]
+base = "Line"
+order = ["vel"]
+docs = { pos = "Steps of the lead" }
+with = { instr = "lead", follow = false }
+`)); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, m := range s.Macros() {
+		for _, p := range m.Params {
+			got = append(got, m.Name+"."+p.Name+": "+p.Doc)
+		}
+	}
+	want := []string{"Lead.vel: How hard, 0 to 1", "Lead.pos: Steps of the lead",
+		"Line.pos: Steps the notes start on", "Line.instr: ", "Line.follow: ", "Line.vel: How hard, 0 to 1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	for _, c := range [][2]string{
+		{`order = ["pos", "nope"]`, `order names undeclared parameter "nope"`},
+		{`order = ["pos", "vel", "pos"]`, `order names parameter "pos" twice`},
+		{`order = "pos"`, `order must be an array of parameter names`},
+		{`docs = { nope = "x" }`, `doc for undeclared parameter "nope"`},
+		{`docs = { pos = 1 }`, `doc for "pos" must be a string`},
+	} {
+		src := strings.Replace(line, `order = ["pos", "instr"]`, "", 1)
+		src = strings.Replace(src, `docs = { pos = "Steps the notes start on", vel = "How hard, 0 to 1" }`, c[0], 1)
+		refuse(t, src, c[1])
+	}
+}
+
 // Check finds, with no document to reach it, what a body or a default invokes
 // by a name written out and could never expand. A name spelled from arguments,
 // and an each that may run no times, are left to the expansion.

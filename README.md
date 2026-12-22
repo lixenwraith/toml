@@ -262,6 +262,9 @@ first no digit:
   `bool`, `string`, `table`, `array` or `any`; `macro` and `each` are reserved.
 - `defaults`: values for optional parameters; every other parameter is required.
 - `doc`: one line for authors, which `Macros` returns.
+- `docs`: a line for a parameter, name to text, and `order`: the parameters'
+  places in a form that lists them, an array of their names, those it leaves
+  out following by name. Neither changes what the macro expands to.
 - `body`: any value: a table, an array, a string or a number.
 - `base` and `with`, in place of `body`: the macro is written over another
   (below).
@@ -356,7 +359,8 @@ with = { pos = ["${beat}"], deg = ["${deg}"] }
   an array to `Lead` and an integer to `Stab`). Declaring a name the base leaves
   open is an error.
 - `defaults` gives or replaces the default of any of those parameters, checked
-  against that parameter's type.
+  against that parameter's type, and `docs` its line: an open parameter keeps
+  the base's until the macro gives another. `order` is the macro's own.
 - `with` is a template as a body is: `${name}` names any of the macro's
   parameters. A value in it written without `$` that invokes nothing is checked
   against the base's type when the definition is read; any other is checked at
@@ -399,9 +403,10 @@ errors there, where `Expand` reports them only for a document that reaches
 them. A name spelled from arguments is not judged.
 
 `Macros` lists a set's macros for a tool, in the order of their names: each
-`Macro` with its `doc` line and its base, each `Param` with its type, its
-default as written or that it is required, and whether its base left it open.
-What it returns is the caller's own.
+`Macro` with its `doc` line and its base, and its parameters in their places,
+each `Param` with its line, its type, its default as written or that it is
+required, and whether its base left it open. What it returns is the caller's
+own.
 
 `Expand` does not modify its document, and its result shares no table or array
 with the document or the set: writing over a result reaches neither. Arrays come

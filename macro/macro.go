@@ -95,6 +95,7 @@ func (k kind) holds(v any) bool {
 
 type param struct {
 	kind  kind
+	doc   string
 	value any  // the default as written
 	def   node // the default, which may invoke
 }
@@ -106,6 +107,7 @@ type macro struct {
 	doc      string
 	names    []string // the parameters' names
 	params   []param
+	places   []int  // the slots as a form lists them, nil for the order of names
 	required uint64 // slots with no default
 	open     uint64 // slots its base left open
 	body     node   // over a base, the invocation of it that a body would write
@@ -173,7 +175,8 @@ type Budget struct {
 func NewSet() *Set { return &Set{} }
 
 // Macro is one of a set's macros as a tool reads it: its doc line, the macro it
-// is written over, and its parameters in the order of their names.
+// is written over, and its parameters in their places, which are the order of
+// their names where the definition gives none.
 type Macro struct {
 	Name   string
 	Doc    string
@@ -185,6 +188,7 @@ type Macro struct {
 // caller's own copy, and nil where the parameter is Required.
 type Param struct {
 	Name     string
+	Doc      string
 	Kind     string // int, float, bool, string, table, array or any
 	Default  any
 	Required bool
@@ -197,12 +201,17 @@ func (s *Set) Macros() []Macro {
 	for _, name := range sortedKeys(s.macros) {
 		m := s.macros[name]
 		sig := Macro{Name: name, Doc: m.doc, Base: m.base, Params: make([]Param, len(m.params))}
-		for slot, key := range m.names {
-			p := Param{Name: key, Kind: kindNames[m.params[slot].kind], Required: m.required>>slot&1 != 0, Open: m.open>>slot&1 != 0}
-			if !p.Required {
-				p.Default, _ = clone(m.params[slot].value)
+		for place := range m.params {
+			slot := place
+			if m.places != nil {
+				slot = m.places[place]
 			}
-			sig.Params[slot] = p
+			in := &m.params[slot]
+			p := Param{Name: m.names[slot], Doc: in.doc, Kind: kindNames[in.kind], Required: m.required>>slot&1 != 0, Open: m.open>>slot&1 != 0}
+			if !p.Required {
+				p.Default, _ = clone(in.value)
+			}
+			sig.Params[place] = p
 		}
 		out = append(out, sig)
 	}
@@ -305,7 +314,7 @@ func define(name string, raw any) (*macro, error) {
 		return nil, errors.New("definition must be a table")
 	}
 	for _, key := range sortedKeys(def) {
-		if !slices.Contains([]string{"base", "body", "defaults", "doc", "params", "with"}, key) {
+		if !slices.Contains([]string{"base", "body", "defaults", "doc", "docs", "order", "params", "with"}, key) {
 			return nil, fmt.Errorf("unknown key %s", quote(key))
 		}
 	}
@@ -367,6 +376,9 @@ func (m *macro) build(def map[string]any, base *macro) error {
 		}
 	}
 
+	if err := m.form(def); err != nil {
+		return err
+	}
 	defaults, ok := def["defaults"].(map[string]any)
 	if def["defaults"] != nil && !ok {
 		return errors.New("defaults must be a table")
@@ -423,6 +435,52 @@ func (m *macro) build(def map[string]any, base *macro) error {
 		f.node = n
 	}
 	return c.unused(params)
+}
+
+// form reads what a tool shows of m's parameters: docs, a line for each it
+// names, and order, their places, those it leaves out following by name
+func (m *macro) form(def map[string]any) error {
+	docs, ok := def["docs"].(map[string]any)
+	if def["docs"] != nil && !ok {
+		return errors.New("docs must be a table of name = line")
+	}
+	for _, key := range sortedKeys(docs) {
+		slot, declared := m.slot(key)
+		line, ok := docs[key].(string)
+		switch {
+		case !declared:
+			return fmt.Errorf("doc for undeclared parameter %s", quote(key))
+		case !ok:
+			return fmt.Errorf("doc for %s must be a string", quote(key))
+		}
+		m.params[slot].doc = line
+	}
+	order, ok := def["order"].([]any)
+	if def["order"] != nil && !ok {
+		return errors.New("order must be an array of parameter names")
+	}
+	if order == nil {
+		return nil
+	}
+	placed := uint64(0)
+	m.places = make([]int, 0, len(m.params))
+	for _, v := range order {
+		key, _ := v.(string)
+		slot, declared := m.slot(key)
+		switch {
+		case !declared:
+			return fmt.Errorf("order names undeclared parameter %s", quote(key))
+		case placed>>slot&1 != 0:
+			return fmt.Errorf("order names parameter %s twice", quote(key))
+		}
+		m.places, placed = append(m.places, slot), placed|1<<slot
+	}
+	for slot := range m.params {
+		if placed>>slot&1 == 0 {
+			m.places = append(m.places, slot)
+		}
+	}
+	return nil
 }
 
 // unused refuses a parameter a definition declares and no template of it names
