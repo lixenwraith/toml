@@ -196,15 +196,15 @@ func (s *Set) Macros() []Macro {
 	out := make([]Macro, 0, len(s.macros))
 	for _, name := range sortedKeys(s.macros) {
 		m := s.macros[name]
-		list := Macro{Name: name, Doc: m.doc, Base: m.base, Params: make([]Param, len(m.params))}
+		sig := Macro{Name: name, Doc: m.doc, Base: m.base, Params: make([]Param, len(m.params))}
 		for slot, key := range m.names {
 			p := Param{Name: key, Kind: kindNames[m.params[slot].kind], Required: m.required>>slot&1 != 0, Open: m.open>>slot&1 != 0}
 			if !p.Required {
 				p.Default, _ = clone(m.params[slot].value)
 			}
-			list.Params[slot] = p
+			sig.Params[slot] = p
 		}
-		out = append(out, list)
+		out = append(out, sig)
 	}
 	return out
 }

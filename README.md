@@ -402,14 +402,14 @@ default as written or that it is required, and whether its base left it open.
 What it returns is the caller's own.
 
 `Expand` does not modify its document, and its result shares no table or array
-with the document or the set: writing over a result reaches neither. Arrays
-come back as `[]any`, whatever form the parser gave them. `Define` leaves its
+with the document or the set: writing over a result reaches neither. Arrays come
+back as `[]any`, whatever form the parser gave them. `Define` leaves its
 document as it was, keeps a copy of the `[macros]` it read, and returns the
-document without them, which shares the document's other values. That
-remainder is what `Expand` takes: it refuses a document still holding
-`[macros]`, so a file meant only to invoke cannot define. The zero `Set` is an empty one. Once defined a set is
-only read, so any number of goroutines may expand and fold through it;
-`Define` is not for concurrent use.
+document without them, which shares the document's other values. That remainder
+is what `Expand` takes: it refuses a document still holding `[macros]`, so a
+file meant only to invoke cannot define. The zero `Set` is an empty one. Once
+defined a set is only read, so any number of goroutines may expand and fold
+through it; `Define` is not for concurrent use.
 
 A document may come from a peer, so every expansion is bounded, and passing a
 bound is an error:
@@ -486,11 +486,12 @@ folded, err := set.Fold(value) // expands to value again
   `each` is read back.
 
 `Fold` does not modify its value, and its result shares no table or array with
-the value or the set; arrays come back as `[]any`. It spends no caller's
-budget, and what it writes expands within `Set.MaxValues`. It refuses what `Expand` refuses, a value holding `[macros]`
-or nested deeper than 1000 levels, and it is bounded: a fold takes at most 64
-steps, a value read, compared or written, for each value of its input times
-each value the set's macros hold, and passing that is an error.
+the value or the set; arrays come back as `[]any`. It spends no caller's budget,
+and what it writes expands within `Set.MaxValues`. It refuses what `Expand`
+refuses, a value holding `[macros]` or nested deeper than 1000 levels, and it is
+bounded: a fold takes at most 64 steps, a value read, compared or written, for
+each value of its input times each value the set's macros hold, and passing that
+is an error.
 
 ## Deliberate subset and deviations
 
