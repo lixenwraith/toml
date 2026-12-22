@@ -240,11 +240,11 @@ doc, err := toml.NewParser(data).Parse()
 doc, err = macro.ExpandDocument(doc) // a document that defines its own macros
 err = toml.Decode(doc, &target)
 
-set := macro.NewSet()       // one set shared by several documents
-err = set.Define(library)   // takes library's [macros]; a name defined twice is an error
-doc, err = set.Expand(doc)  // doc defines none; its invocations use the set
+set := macro.NewSet()        // one set shared by several documents
+_, err = set.Define(library) // reads library's [macros]; a name defined twice is an error
+doc, err = set.Expand(doc)   // doc defines none; its invocations use the set
 
-var b macro.Budget          // one bound for a group of documents
+var b macro.Budget           // one bound for a group of documents
 doc, err = set.ExpandIn(&b, doc)
 ```
 
@@ -366,9 +366,11 @@ documents given, so equal bytes expand to equal trees.
 
 `Expand` does not modify its document, and its result shares no table or array
 with the document or the set: writing over a result reaches neither. Arrays
-come back as `[]any`, whatever form the parser gave them. `Expand` refuses a
-document holding `[macros]` that `Define` has not taken, so a file meant only
-to invoke cannot define. The zero `Set` is an empty one. Once defined a set is
+come back as `[]any`, whatever form the parser gave them. `Define` leaves its
+document as it was, keeps a copy of the `[macros]` it read, and returns the
+document without them, which shares the document's other values. That
+remainder is what `Expand` takes: it refuses a document still holding
+`[macros]`, so a file meant only to invoke cannot define. The zero `Set` is an empty one. Once defined a set is
 only read, so any number of goroutines may expand and fold through it;
 `Define` is not for concurrent use.
 

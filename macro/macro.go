@@ -173,25 +173,36 @@ func NewSet() *Set { return &Set{} }
 // ExpandDocument expands a document that defines its own macros.
 func ExpandDocument(doc map[string]any) (map[string]any, error) {
 	var s Set
-	if err := s.Define(doc); err != nil {
+	rest, err := s.Define(doc)
+	if err != nil {
 		return nil, err
 	}
-	return s.Expand(doc)
+	return s.Expand(rest)
 }
 
-// Define moves doc's [macros] into the set, which keeps them. A name defined
-// twice is an error across documents too, so a library cannot silently shadow
-// its user. A base is one of doc's macros, in any order of names, or one the
-// set holds already.
-func (s *Set) Define(doc map[string]any) error {
+// Define reads doc's [macros] into the set and returns doc without them. doc
+// is not modified and the set keeps a copy, so the two share nothing. A name
+// defined twice is an error across documents too, so a library cannot silently
+// shadow its user. A base is one of doc's macros, in any order of names, or one
+// the set holds already.
+func (s *Set) Define(doc map[string]any) (map[string]any, error) {
 	raw, ok := doc[keyMacros]
 	if !ok {
-		return nil
+		return doc, nil
 	}
-	delete(doc, keyMacros)
-	table, ok := raw.(map[string]any)
+	rest := make(map[string]any, len(doc)-1)
+	for k, v := range doc {
+		if k != keyMacros {
+			rest[k] = v
+		}
+	}
+	held, err := copied(raw, 0)
+	if err != nil {
+		return nil, fmt.Errorf("macros: %w", err)
+	}
+	table, ok := held.(map[string]any)
 	if !ok {
-		return errors.New("macros must be a table")
+		return nil, errors.New("macros must be a table")
 	}
 	if s.macros == nil {
 		s.macros = make(map[string]*macro)
@@ -200,11 +211,11 @@ func (s *Set) Define(doc map[string]any) error {
 	waiting := map[string]*macro{} // those over a base, until it is built
 	for _, name := range names {
 		if _, dup := s.macros[name]; dup {
-			return fmt.Errorf("macro %s is defined twice", quote(name))
+			return nil, fmt.Errorf("macro %s is defined twice", quote(name))
 		}
 		m, err := define(name, table[name])
 		if err != nil {
-			return fmt.Errorf("macro %s: %w", quote(name), err)
+			return nil, fmt.Errorf("macro %s: %w", quote(name), err)
 		}
 		if m.part == "with" {
 			waiting[name] = m
@@ -224,24 +235,24 @@ func (s *Set) Define(doc map[string]any) error {
 		for _, m := range slices.Backward(chain) {
 			base := s.macros[m.base]
 			if _, here := table[m.base]; base == nil && here {
-				return fmt.Errorf("macro %s is its own base through %s", quote(m.base), quote(m.name))
+				return nil, fmt.Errorf("macro %s is its own base through %s", quote(m.base), quote(m.name))
 			} else if base == nil {
-				return fmt.Errorf("macro %s: unknown base %s", quote(m.name), quote(m.base))
+				return nil, fmt.Errorf("macro %s: unknown base %s", quote(m.name), quote(m.base))
 			}
 			def := table[m.name].(map[string]any)
 			if err := m.build(def, base); err != nil {
-				return fmt.Errorf("macro %s: %w", quote(m.name), err)
+				return nil, fmt.Errorf("macro %s: %w", quote(m.name), err)
 			}
 			with, _ := def["with"].(map[string]any)
 			open := len(base.names) - len(with)
 			if open > maxOpen-s.open {
-				return fmt.Errorf("macro %s: bases leave more than %d parameters open", quote(m.name), maxOpen)
+				return nil, fmt.Errorf("macro %s: bases leave more than %d parameters open", quote(m.name), maxOpen)
 			}
 			s.open += open
 			s.macros[m.name] = m
 		}
 	}
-	return nil
+	return rest, nil
 }
 
 // define reads a definition. One over a base comes back unbuilt: its
@@ -420,12 +431,6 @@ func (c *compiler) compile(v any, depth int) (n node, plain bool, err error) {
 		}
 	case map[string]any:
 		return c.table(v, depth, false)
-	case []map[string]any:
-		list := make([]any, len(v))
-		for i, t := range v {
-			list[i] = t
-		}
-		return c.array(list, depth)
 	case []any:
 		return c.array(v, depth)
 	}
@@ -519,9 +524,6 @@ func (c *compiler) table(t map[string]any, depth int, keep bool) (node, bool, er
 		if err != nil {
 			return n, false, at(err, k)
 		}
-		if f.node.op == opStatic {
-			t[k] = f.node.value // an array of tables now reads as an array
-		}
 		if !(plain && same) && n.fields == nil {
 			n.fields = make([]field, len(keys))
 			for j, prev := range keys[:i] {
@@ -566,9 +568,6 @@ func (c *compiler) array(a []any, depth int) (node, bool, error) {
 		sub, plain, err := c.compile(el, depth+1)
 		if err != nil {
 			return n, false, atIndex(err, i)
-		}
-		if sub.op == opStatic {
-			a[i] = sub.value
 		}
 		if !plain && n.elems == nil {
 			n.elems = make([]node, len(a))
@@ -1175,6 +1174,42 @@ func (e *expander) text(segs []segment, c *call) (string, error) {
 		}
 	}
 	return b.String(), nil
+}
+
+// copied is clone for a tree no bound has been checked on: it refuses one
+// nested past what a result may be
+func copied(v any, d int) (any, error) {
+	if d > maxNesting {
+		return nil, errNesting
+	}
+	var err error
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, x := range v {
+			if out[k], err = copied(x, d+1); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(v))
+		for i, x := range v {
+			if out[i], err = copied(x, d+1); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	case []map[string]any:
+		out := make([]any, len(v))
+		for i, x := range v {
+			if out[i], err = copied(x, d+1); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	return v, nil
 }
 
 // clone copies v, arrays as []any, and counts the values in it

@@ -206,10 +206,10 @@ body = 1`, `parameter "each": not a usable name`},
 // name defined in both is refused rather than shadowed.
 func TestDefinitionsBelongToTheSet(t *testing.T) {
 	s := NewSet()
-	if err := s.Define(parse(t, "[macros.M]\nbody = 1\n")); err != nil {
+	if _, err := s.Define(parse(t, "[macros.M]\nbody = 1\n")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Define(parse(t, "[macros.M]\nbody = 2\n")); err == nil {
+	if _, err := s.Define(parse(t, "[macros.M]\nbody = 2\n")); err == nil {
 		t.Fatal("a second definition of M was accepted")
 	}
 	if _, err := s.Expand(parse(t, "[macros.N]\nbody = 1\n")); err == nil {
@@ -218,6 +218,33 @@ func TestDefinitionsBelongToTheSet(t *testing.T) {
 	out, err := s.Expand(parse(t, "a = { macro = \"M\" }\n"))
 	if err != nil || out["a"] != int64(1) {
 		t.Fatalf("got %v, %v", out, err)
+	}
+}
+
+// Define reads its document and leaves it as it was. What it returns is the
+// document without [macros], and the set keeps a copy of those: writing over
+// the document afterwards reaches no expansion.
+func TestDefineLeavesItsDocument(t *testing.T) {
+	const src = "[macros.M.body]\nfixed = { a = 1 }\n[[macros.M.body.rows]]\nk = 1\n[x]\ny = { macro = \"M\" }\n"
+	doc := parse(t, src)
+	var s Set
+	rest, err := s.Define(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(doc, parse(t, src)) {
+		t.Fatalf("Define changed its document: %v", doc)
+	}
+	if _, defines := rest["macros"]; defines || len(rest) != 1 {
+		t.Fatalf("the remainder is %v", rest)
+	}
+	want, err := s.Expand(rest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scribble(doc["macros"])
+	if got, err := s.Expand(rest); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("writing over the document's [macros] reached the set: %v (%v)", got, err)
 	}
 }
 
@@ -261,7 +288,7 @@ func TestExpansionIsBounded(t *testing.T) {
 	}
 
 	s := &Set{MaxValues: 8}
-	if err := s.Define(parse(t, "[macros.M]\nbody = [1, 2, 3]\n")); err != nil {
+	if _, err := s.Define(parse(t, "[macros.M]\nbody = [1, 2, 3]\n")); err != nil {
 		t.Fatal(err)
 	}
 	two := parse(t, "a = { macro = \"M\" }\nb = { macro = \"M\" }\n")
@@ -281,7 +308,8 @@ func TestExpansionIsBounded(t *testing.T) {
 func TestADefinedSetServesGoroutines(t *testing.T) {
 	doc := parse(t, bank(2))
 	var s Set
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		t.Fatal(err)
 	}
 	want, err := s.Expand(doc)
@@ -307,7 +335,7 @@ func TestADefinedSetServesGoroutines(t *testing.T) {
 // among them, and its Spent is what they wrote.
 func TestABudgetBoundsTheExpansionsGivenIt(t *testing.T) {
 	var s Set
-	if err := s.Define(parse(t, "[macros.M]\nbody = [1, 2, 3]\n")); err != nil {
+	if _, err := s.Define(parse(t, "[macros.M]\nbody = [1, 2, 3]\n")); err != nil {
 		t.Fatal(err)
 	}
 	b := &Budget{Max: 8}
@@ -423,7 +451,8 @@ B = { macro = "Branch", at = { x = [4] }, cells = [{ y = { macro = "Leaf", at = 
 `
 	s := NewSet()
 	doc := parse(t, src)
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		t.Fatal(err)
 	}
 	kept, _ := clone(doc)
@@ -504,7 +533,8 @@ func through(t *testing.T, src string) (map[string]any, int, error) {
 	t.Helper()
 	var s Set
 	doc := parse(t, src)
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		return nil, 0, err
 	}
 	b := &Budget{}
@@ -764,17 +794,17 @@ list = [{ macro = "C" }, { macro = "A", a = 4 }, { macro = "B", a = 5, b = 6 }]
 	const library, entry = "[macros.Raider]\nparams = { hp = \"int\" }\nbody = { hp = \"${hp}\" }\n",
 		"[macros.Rank1]\nbase = \"Raider\"\nwith = { hp = 8 }\n"
 	s := NewSet()
-	if err := s.Define(parse(t, library)); err != nil {
+	if _, err := s.Define(parse(t, library)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Define(parse(t, entry)); err != nil {
+	if _, err := s.Define(parse(t, entry)); err != nil {
 		t.Fatalf("a base of an earlier document: %v", err)
 	}
 	if out, err := s.Expand(parse(t, "a = { macro = \"Rank1\" }\n")); err != nil || !reflect.DeepEqual(out["a"], map[string]any{"hp": int64(8)}) {
 		t.Fatalf("got %v, %v", out, err)
 	}
 	s = NewSet()
-	if err := s.Define(parse(t, entry)); err == nil || !strings.Contains(err.Error(), `macro "Rank1": unknown base "Raider"`) {
+	if _, err := s.Define(parse(t, entry)); err == nil || !strings.Contains(err.Error(), `macro "Rank1": unknown base "Raider"`) {
 		t.Fatalf("a base of a later document: %v", err)
 	}
 }
@@ -823,14 +853,14 @@ func TestTheParametersBasesLeaveOpenAreBounded(t *testing.T) {
 		fmt.Fprintf(&b, "[macros.M%d]\nbase = \"B\"\n", i)
 	}
 	s := NewSet()
-	if err := s.Define(parse(t, b.String())); err != nil {
+	if _, err := s.Define(parse(t, b.String())); err != nil {
 		t.Fatalf("%d open parameters: %v", maxOpen, err)
 	}
-	err := s.Define(parse(t, "[macros.Over]\nbase = \"B\"\nwith = { p0 = 1 }\n"))
+	_, err := s.Define(parse(t, "[macros.Over]\nbase = \"B\"\nwith = { p0 = 1 }\n"))
 	if err == nil || !strings.Contains(err.Error(), `macro "Over": bases leave more than 65536 parameters open`) {
 		t.Fatalf("63 more through the same set: %v", err)
 	}
-	if err := s.Define(parse(t, fixed.String())); err != nil {
+	if _, err := s.Define(parse(t, fixed.String())); err != nil {
 		t.Fatalf("a macro that leaves none open, after one refused: %v", err)
 	}
 }
@@ -1104,7 +1134,8 @@ func folds(t *testing.T, src, want string) {
 	t.Helper()
 	doc := parse(t, src)
 	var s Set
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		t.Fatal(err)
 	}
 	value, err := s.Expand(doc)
@@ -1433,7 +1464,8 @@ each = { kind = "row", cells = [{ macro = "Cell", x = 1 }, { macro = "Cell", x =
 func TestAFoldWritesWhatItsAuthorWrote(t *testing.T) {
 	doc := parse(t, bank(8))
 	var s Set
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		t.Fatal(err)
 	}
 	value, err := s.Expand(doc)
@@ -1452,7 +1484,8 @@ func TestAFoldWritesWhatItsAuthorWrote(t *testing.T) {
 func TestAFoldSharesNothing(t *testing.T) {
 	doc := parse(t, bank(2))
 	var s Set
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		t.Fatal(err)
 	}
 	value, _ := s.Expand(doc)
@@ -1484,7 +1517,8 @@ params = { l = "array" }
 body = [{ macro = "Pair", each = { a = "${l}", b = "${l}" } }]
 `)
 	var s Set
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		t.Fatal(err)
 	}
 	list := make([]any, 8000)
@@ -1507,7 +1541,8 @@ func TestAFoldIsBounded(t *testing.T) {
 	b.WriteString("[macros.A16]\nbody = { k = 0 }\n[macros.Top]\nparams = { z = \"int\" }\nbody = { z = \"${z}\", t = { macro = \"A0\" } }\n")
 	doc := parse(t, b.String())
 	var s Set
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		t.Fatal(err)
 	}
 	deep := any(int64(1))
@@ -1541,7 +1576,7 @@ func FuzzFold(f *testing.F) {
 			return
 		}
 		var s Set
-		if s.Define(doc) != nil {
+		if doc, err = s.Define(doc); err != nil {
 			return
 		}
 		out, err := s.Expand(doc)
@@ -1649,7 +1684,8 @@ func BenchmarkFold(b *testing.B) {
 	src := bank(84)
 	doc := parse(b, src)
 	s := &Set{MaxValues: math.MaxInt}
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		b.Fatal(err)
 	}
 	value, err := s.Expand(doc)
@@ -1671,7 +1707,8 @@ func BenchmarkExpand(b *testing.B) {
 	src := bank(84)
 	doc := parse(b, src)
 	s := &Set{MaxValues: math.MaxInt}
-	if err := s.Define(doc); err != nil {
+	doc, err := s.Define(doc)
+	if err != nil {
 		b.Fatal(err)
 	}
 	b.SetBytes(int64(len(src)))
