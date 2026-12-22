@@ -296,6 +296,40 @@ with = { follow = false, pos = ["${at}"] }
 	}
 }
 
+// Check finds, with no document to reach it, what a body or a default invokes
+// by a name written out and could never expand. A name spelled from arguments,
+// and an each that may run no times, are left to the expansion.
+func TestCheckResolvesWhatBodiesInvoke(t *testing.T) {
+	const leaf = "[macros.Leaf]\nparams = { n = \"int\", tag = \"string\" }\ndefaults = { tag = \"t\" }\nbody = { n = \"${n}\", tag = \"${tag}\" }\n"
+	for _, c := range []struct{ name, src, want string }{
+		{"a set that resolves", leaf + "[macros.M]\nparams = { k = \"string\", ns = \"array\" }\nbody = { one = { macro = \"Leaf\", n = 1 }, by = { macro = \"${k}Leaf\" }, all = [{ macro = \"Leaf\", each = { n = \"${ns}\" } }] }\n", ""},
+		{"an unknown macro", "[macros.M]\nbody = { on_enter = [{ macro = \"Emit\" }] }\n", `macro "M": body.on_enter[0]: unknown macro "Emit"`},
+		{"an unknown argument", leaf + "[macros.M]\nbody = { a = { macro = \"Leaf\", n = 1, x = 2 } }\n", `macro "M": body.a: macro "Leaf": unknown argument "x"`},
+		{"an argument of the wrong type", leaf + "[macros.M]\nbody = { a = { macro = \"Leaf\", n = \"one\" } }\n", `macro "M": body.a: macro "Leaf": argument "n": want int, got string`},
+		{"a required argument left out", leaf + "[macros.M]\nbody = { a = { macro = \"Leaf\", tag = \"x\" } }\n", `macro "M": body.a: macro "Leaf": missing argument "n"`},
+		{"an argument in each and beside it", leaf + "[macros.M]\nbody = [{ macro = \"Leaf\", n = 1, each = { n = [1] } }]\n", `macro "M": body[0]: macro "Leaf": each: argument "n" is also given directly`},
+		{"each as a value", leaf + "[macros.M]\nbody = { a = { macro = \"Leaf\", each = { n = [1] } } }\n", `macro "M": body.a: each expands only inside an array`},
+		{"a default's invocation", "[macros.M]\nparams = { t = \"any\" }\ndefaults = { t = { macro = \"Nope\" } }\nbody = \"${t}\"\n", `macro "M": defaults.t: unknown macro "Nope"`},
+		{"a macro that reaches itself", "[macros.A]\nbody = { macro = \"B\" }\n[macros.B]\nbody = [{ macro = \"A\" }]\n", `macro "A" invokes itself through A → B`},
+		{"a macro that reaches itself only under each", "[macros.A]\nparams = { ns = \"array\" }\nbody = [{ macro = \"A\", each = { ns = \"${ns}\" } }]\n", ""},
+	} {
+		var s Set
+		if _, err := s.Define(parse(t, c.src)); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if err := s.Check(); c.want == "" && err != nil || c.want != "" && (err == nil || err.Error() != c.want) {
+			t.Errorf("%s: got %v, want %q", c.name, err, c.want)
+		}
+	}
+	var s Set
+	if _, err := s.Define(parse(t, "[macros.M]\nbody = { macro = \"Later\" }\n")); err != nil || s.Check() == nil {
+		t.Fatalf("a body naming a macro the set lacks: %v", err)
+	}
+	if _, err := s.Define(parse(t, "[macros.Later]\nbody = 1\n")); err != nil || s.Check() != nil {
+		t.Fatalf("the same once a later Define brings it: %v, %v", err, s.Check())
+	}
+}
+
 // Define reads its document and leaves it as it was. What it returns is the
 // document without [macros], and the set keeps a copy of those: writing over
 // the document afterwards reaches no expansion.
@@ -1109,6 +1143,11 @@ func FuzzExpandDocument(f *testing.F) {
 			return
 		}
 		again, _ := toml.NewParser([]byte(src)).Parse()
+		var s Set
+		if _, err := s.Define(doc); err == nil {
+			s.Check() // a peer's definitions are judged and listed, never trusted
+			s.Macros()
+		}
 		out, err := ExpandDocument(doc)
 		twice, errTwice := ExpandDocument(again)
 		if err != nil {

@@ -247,6 +247,7 @@ doc, err = set.Expand(doc)   // doc defines none; its invocations use the set
 var b macro.Budget           // one bound for a group of documents
 doc, err = set.ExpandIn(&b, doc)
 
+err = set.Check()            // what the set's bodies invoke resolves
 for _, m := range set.Macros() { // each macro's doc line, base and parameters
     fmt.Println(m.Name, m.Doc)
 }
@@ -372,6 +373,13 @@ is read once, into the template every invocation instantiates, so an expansion
 costs what it reads and writes: the document, and the values it writes.
 Expansion is a pure function of the documents given, so equal bytes expand to
 equal trees.
+
+`Check` judges a set every `Define` has been given: what its bodies and
+defaults invoke by a name written out. A macro the set lacks, an argument the
+macro does not take, one written out of the wrong type, a required one left
+out, `each` where no array holds it, and a macro that always reaches itself are
+errors there, where `Expand` reports them only for a document that reaches
+them. A name spelled from arguments is not judged.
 
 `Macros` lists a set's macros for a tool, in the order of their names: each
 `Macro` with its `doc` line and its base, each `Param` with its type, its

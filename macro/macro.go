@@ -676,6 +676,155 @@ func measure(v any) (size, height int) {
 	return size, height + 1
 }
 
+// Check reports the first invocation a body or a default writes that cannot
+// expand as written: a macro the set lacks, an argument it does not take, one
+// written out of the wrong type or a required one left out, each as a value,
+// or a macro that always reaches itself. A name spelled from arguments is not
+// judged, so Check is for a set every Define has been given.
+func (s *Set) Check() error {
+	names := sortedKeys(s.macros)
+	for _, name := range names {
+		m := s.macros[name]
+		err := at(s.check(&m.body, false), m.part)
+		for slot := 0; slot < len(m.params) && err == nil; slot++ {
+			if m.open>>slot&1 == 0 {
+				err = at(at(s.check(&m.params[slot].def, false), m.names[slot]), "defaults")
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("macro %s: %w", quote(name), err)
+		}
+	}
+	// A macro whose body invokes it again by name, each aside, never expands
+	state := make(map[string]int8, len(names))
+	var chain []string
+	var visit func(name string) error
+	visit = func(name string) error {
+		switch state[name] {
+		case 1:
+			from := slices.Index(chain, name)
+			spelled := make([]string, 0, len(chain)-from)
+			for _, link := range chain[from:] {
+				spelled = append(spelled, spell(link))
+			}
+			return fmt.Errorf("macro %s invokes itself through %s", quote(name), strings.Join(spelled, " → "))
+		case 2:
+			return nil
+		}
+		state[name], chain = 1, append(chain, name)
+		for _, next := range s.macros[name].body.invoked(nil) {
+			if s.macros[next] != nil {
+				if err := visit(next); err != nil {
+					return err
+				}
+			}
+		}
+		state[name], chain = 2, chain[:len(chain)-1]
+		return nil
+	}
+	for _, name := range names {
+		if err := visit(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// check judges the invocations under n, an array's element where element is set
+func (s *Set) check(n *node, element bool) error {
+	switch n.op {
+	case opArray:
+		for i := range n.elems {
+			if err := s.check(&n.elems[i], true); err != nil {
+				return atIndex(err, i)
+			}
+		}
+	case opTable:
+		for i := range n.fields {
+			if err := s.check(&n.fields[i].node, false); err != nil {
+				return at(err, n.fields[i].key)
+			}
+		}
+	case opInvoke:
+		return s.checkInvoke(n, element)
+	}
+	return nil
+}
+
+func (s *Set) checkInvoke(n *node, element bool) error {
+	if len(n.elems) > 1 && !element {
+		return errEachValue
+	}
+	var m *macro
+	if name := &n.elems[0]; name.op == opValue {
+		text, ok := name.value.(string)
+		if !ok {
+			return errors.New("macro name must be a string")
+		}
+		if m = s.macros[text]; m == nil {
+			return fmt.Errorf("unknown macro %s", quote(text))
+		}
+	}
+	given, settled := uint64(0), m != nil
+	for i := range n.fields {
+		f := &n.fields[i]
+		if m != nil {
+			slot, ok := m.slot(f.key)
+			if !ok {
+				return in(fmt.Errorf("unknown argument %s", quote(f.key)), m.name)
+			}
+			if k := m.params[slot].kind; (f.node.op == opValue || f.node.op == opStatic) && !k.holds(f.node.value) {
+				return in(fmt.Errorf("argument %s: want %s, got %s", quote(f.key), kindNames[k], kindName(f.node.value)), m.name)
+			}
+			given |= 1 << slot
+		}
+		if err := s.check(&f.node, false); err != nil {
+			return at(err, f.key)
+		}
+	}
+	if len(n.elems) > 1 {
+		each := &n.elems[1]
+		if settled = settled && each.op == opTable && !each.dynamic; settled {
+			for i := range each.fields {
+				slot, ok := m.slot(each.fields[i].key)
+				switch {
+				case !ok:
+					return in(fmt.Errorf("each: unknown argument %s", quote(each.fields[i].key)), m.name)
+				case given>>slot&1 != 0:
+					return in(fmt.Errorf("each: argument %s is also given directly", quote(each.fields[i].key)), m.name)
+				}
+				given |= 1 << slot
+			}
+		}
+		if err := s.check(each, false); err != nil {
+			return at(err, keyEach)
+		}
+	}
+	if settled && m.required&^given != 0 {
+		name := m.names[bits.TrailingZeros64(m.required&^given)]
+		return in(fmt.Errorf("missing argument %s", quote(name)), m.name)
+	}
+	return nil
+}
+
+// invoked adds the macros n invokes by a name written out, each aside
+func (n *node) invoked(names []string) []string {
+	if n.op == opInvoke && len(n.elems) == 1 && n.elems[0].op == opValue {
+		if text, ok := n.elems[0].value.(string); ok {
+			names = append(names, text)
+		}
+	}
+	for i := range n.elems {
+		if n.op != opInvoke || i > 0 {
+			names = n.elems[i].invoked(names)
+		}
+	}
+	for i := range n.fields {
+		names = n.fields[i].node.invoked(names)
+	}
+	return names
+}
+
 // Expand returns doc with every invocation replaced, under a budget of its own
 // of MaxValues. doc is not modified, and the result shares no table or array
 // with it or with the set. Arrays come back as []any, whatever form the parser
