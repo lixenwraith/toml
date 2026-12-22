@@ -198,7 +198,7 @@ func TestAnExpressionsSizeIsBoundedAsItIsRead(t *testing.T) {
 
 // What an expression computes is charged to the expansion's budget as it is
 // computed: a term each time it is, and a range's elements before they are
-// built, wherever in the expression the range stands.
+// built, which is where an array is taken from it and nowhere before.
 func TestWhatAnExpressionComputesIsCharged(t *testing.T) {
 	const doc = "[out]\nv = [{ macro = \"M\", each = { n = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] } }]\n"
 	_, plain, err := through(t, "[macros.M]\nparams = { n = \"int\" }\nbody = \"$n\"\n"+doc)
@@ -207,7 +207,8 @@ func TestWhatAnExpressionComputesIsCharged(t *testing.T) {
 		t.Fatalf("ten values cost %d as they stand and %d computed from three terms (%v, %v)", plain, computed, err, cerr)
 	}
 	for _, c := range [][2]string{
-		{`"${len(range(65536)) + len(range(65536))}"`, "expansion exceeds 1000 values"},
+		{`"${range(65536)}"`, "expansion exceeds 1000 values"},
+		{`"${` + strings.Repeat("len(range(65536)) + ", 50) + `range(65536)[65535]}"`, ""},
 		{`"${range(65537)}"`, "range of more than 65536 elements"},
 		{`"${range(0, 9223372036854775807, 1)}"`, "range of more than 65536 elements"},
 		{`"${range(1, 2, 0)}"`, "range steps by zero"},
@@ -217,8 +218,8 @@ func TestWhatAnExpressionComputesIsCharged(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Expand(rest); err == nil || !strings.Contains(err.Error(), c[1]) {
-			t.Errorf("%s: got %v, want %q", c[0], err, c[1])
+		if _, err := s.Expand(rest); c[1] == "" && err != nil || c[1] != "" && (err == nil || !strings.Contains(err.Error(), c[1])) {
+			t.Errorf("%.60s: got %v, want %q", c[0], err, c[1])
 		}
 	}
 }
@@ -291,4 +292,117 @@ func TestArithmeticRefusesWhatItCannotHold(t *testing.T) {
 	}
 	equal(t, expand(t, "[macros.M]\nparams = { n = \"int\" }\nbody = [\"${(-9223372036854775807 - n) % -1}\", \"${-9223372036854775807 - n}\"]\n[out]\nv = [{ macro = \"M\", n = 1 }]\n"),
 		"[out]\nv = [0, -9223372036854775808]\n")
+}
+
+// A fold checks a computed value once the rest of its body has bound its
+// parameters, wherever in the body the two stand and through an invocation,
+// and reads an each's computed column after the fields beside it, so what
+// folds does not turn on how a body's keys sort.
+func TestAComputedValueIsCheckedOnceItsBodyHasBoundItsParameters(t *testing.T) {
+	folds(t, `
+[macros.Early]
+params = { n = "int" }
+body = { a = "${n * 2}", z = ["$n"] }
+[macros.Late]
+params = { n = "int" }
+body = { kind = "late", a = ["$n"], z = "${n * 2}" }
+[macros.Deep]
+params = { n = "int", side = "string" }
+body = { kind = "deep", in = { v = "${n + 1}", id = "${side}_${n + 1}" }, n = ["$n"] }
+[macros.Keyed]
+params = { n = "int" }
+body = { kind = "keyed", n = "$n", "k${n % 2}" = [true] }
+[macros.Inner]
+params = { k = "int" }
+body = { v = "${k * 2}" }
+[macros.Outer]
+params = { n = "int" }
+body = { kind = "outer", a = { macro = "Inner", k = "${n + 0}" }, z = ["$n"] }
+[macros.Steps]
+params = { n = "int" }
+body = { kind = "steps", a = [{ macro = "Inner", each = { k = "${range(1, n + 1)}" } }], z = ["$n"] }
+
+[doc]
+early = { a = 6, z = [3] }
+late = { kind = "late", a = [3], z = 6 }
+deep = { kind = "deep", in = { v = 4, id = "l_4" }, n = [3] }
+keyed = { kind = "keyed", n = 3, k1 = [true] }
+outer = { kind = "outer", a = { v = 6 }, z = [3] }
+steps = { kind = "steps", a = [{ v = 2 }, { v = 4 }, { v = 6 }], z = [3] }
+wrong = { kind = "late", a = [3], z = 7 }
+other = { kind = "deep", in = { v = 4, id = "l_5" }, n = [3] }
+`, `
+[doc]
+early = { macro = "Early", n = 3 }
+late = { macro = "Late", n = 3 }
+deep = { macro = "Deep", n = 3, side = "l" }
+keyed = { macro = "Keyed", n = 3 }
+outer = { macro = "Outer", n = 3 }
+steps = { macro = "Steps", n = 3 }
+wrong = { kind = "late", a = [3], z = 7 }
+other = { kind = "deep", in = { v = 4, id = "l_5" }, n = [3] }
+`)
+}
+
+// A parameter only expressions read is never solved for: its macro folds
+// where the value is what its default computes, and is left alone elsewhere.
+func TestAParameterOnlyExpressionsReadFoldsAtItsDefault(t *testing.T) {
+	folds(t, `
+[macros.Hit]
+params = { pos = "int" }
+body = { hit = true, pos = "$pos" }
+[macros.Kick]
+params = { bars = "int" }
+defaults = { bars = 1 }
+body = [{ macro = "Hit", each = { pos = "${range(0, bars * 8, 4)}" } }]
+[macros.Twice]
+params = { n = "int" }
+defaults = { n = 2 }
+body = { twice = "${n * 2}", tag = "t" }
+[macros.At]
+params = { at = "table" }
+defaults = { at = { x = 1, y = 2 } }
+body = { kind = "at", x = "${at.x}", y = "${at.y}" }
+[macros.Cell]
+params = { cell = "table" }
+body = { kind = "cell", x = "${cell.x}" }
+
+[doc]
+one = [{ macro = "Kick" }]
+two = [{ macro = "Kick", bars = 2 }]
+four = { twice = 4, tag = "t" }
+six = { twice = 6, tag = "t" }
+at = { kind = "at", x = 1, y = 2 }
+moved = { kind = "at", x = 5, y = 2 }
+cell = { kind = "cell", x = 5 }
+`, `
+[doc]
+one = [{ macro = "Kick" }]
+two = [{ macro = "Kick" }, { macro = "Hit", pos = 8 }, { macro = "Hit", pos = 12 }]
+four = { macro = "Twice" }
+six = { twice = 6, tag = "t" }
+at = { macro = "At" }
+moved = { kind = "at", x = 5, y = 2 }
+cell = { kind = "cell", x = 5 }
+`)
+}
+
+// A column a range gives is computed once an each and never built to be read:
+// a long run folds to its invocation well within the fold's bound.
+func TestALongRunOfAComputedColumnFoldsWithinItsBound(t *testing.T) {
+	folds(t, `
+[macros.Hit]
+params = { pos = "int", vel = "float" }
+body = { hit = true, pos = "$pos", vel = "$vel" }
+[macros.Run]
+params = { n = "int", vel = "float" }
+defaults = { n = 16000 }
+body = [{ macro = "Hit", each = { pos = "${range(n)}" }, vel = "$vel" }]
+
+[doc]
+run = [{ macro = "Run", vel = 0.5 }]
+`, `
+[doc]
+run = [{ macro = "Run", vel = 0.5 }]
+`)
 }

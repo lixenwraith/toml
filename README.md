@@ -467,8 +467,9 @@ bound is an error:
 - `Set.MaxValues` values written by one `Expand`, `DefaultMaxValues` (2^18)
   when zero: each value a body writes, a copied argument's or default's among
   them. An expression is charged as it computes: a value for each term, each
-  time, and for each element a `range` builds, before it is built; a table or
-  an array it gives is copied and charged as a placed argument is.
+  time, and a table or an array it gives is copied and charged as a placed
+  argument is. A `range` is built only where an array is taken from it, its
+  elements charged first: its length and its elements are read without it.
   `ExpandIn` spends a `Budget` in that budget's place: the documents
   expanded under one `Budget` share its `Max`, and its `Spent` is what they
   wrote. A loader whose files must be bounded together passes them one; a
@@ -512,6 +513,14 @@ folded, err := set.Fold(value) // expands to value again
   Then the fewest arguments, then the first name, so one value always folds
   one way.
 - **Defaults.** An argument equal to its parameter's default is left out.
+- **Computed values.** What a body computes is checked, never solved for: once
+  the rest of the body has bound its parameters, the expression is computed and
+  compared. A parameter only expressions read is so left to its default: its
+  macro folds where the value is what the default computes, and nowhere else,
+  and with no default, or a table read only through its fields, not at all. A
+  column an `each` computes is computed once, after the fields beside its
+  array have been read, and a key an expression spells from the other fields
+  of its table.
 - **The same value.** A fold's expansion is its value again under one rule,
   made for what `Marshal` writes of a Go struct, where a field at its zero
   value is absent and a float field writes `1.0` where a body wrote `1`:
@@ -532,10 +541,10 @@ folded, err := set.Fold(value) // expands to value again
   invocation that does not come back is dropped and its part left as it was.
 - **A fixed point.** Folding a fold's expansion gives the fold again.
 - **Left alone.** A body that invokes by a name spelled from arguments
-  (`"${theme}Fg"`); a body that computes any of its values; text around more
-  than one reference still unknown, whose split nothing settles; an `each`
-  written as one reference; a table holding nothing but zero values; and macros
-  the set does not hold. A run of single
+  (`"${theme}Fg"`); a value computed from a parameter nothing else in the body
+  gives; text around more than one reference still unknown, whose split nothing
+  settles; an `each` written as one reference; a table holding nothing but zero
+  values; and macros the set does not hold. A run of single
   elements is not gathered into one invocation with `each`: only a body's own
   `each` is read back.
 
@@ -543,9 +552,9 @@ folded, err := set.Fold(value) // expands to value again
 the value or the set; arrays come back as `[]any`. It spends no caller's budget,
 and what it writes expands within `Set.MaxValues`. It refuses what `Expand`
 refuses, a value holding `[macros]` or nested deeper than 1000 levels, and it is
-bounded: a fold takes at most 64 steps, a value read, compared or written, for
-each value of its input times each value the set's macros hold, and passing that
-is an error.
+bounded: a fold takes at most 64 steps, a value read, compared or written or a
+term computed, for each value of its input times each value and term the set's
+macros hold, and passing that is an error.
 
 ## Deliberate subset and deviations
 

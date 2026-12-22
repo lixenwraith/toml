@@ -57,6 +57,23 @@ type expr struct {
 	args []expr
 }
 
+// series is the array a range gives, built only where a place or an each takes
+// it: its length and its elements cost a fold or an expansion nothing more
+type series struct {
+	from, step uint64
+	count      int
+}
+
+func (r series) at(i int) int64 { return int64(r.from + uint64(i)*r.step) }
+
+func (r series) build() []any {
+	out := make([]any, r.count)
+	for i := range out {
+		out[i] = r.at(i)
+	}
+	return out
+}
+
 // formula is what stands between ${ and } and is no bare name: its text for an
 // error, and its terms
 type formula struct {
@@ -492,14 +509,17 @@ func elementOf(v, i any) (any, error) {
 		return fieldOf(v, key)
 	}
 	var list []any
+	size := 0
 	switch t := v.(type) {
 	case []any:
-		list = t
+		list, size = t, len(t)
+	case series:
+		size = t.count
 	case *part:
 		if t.table {
 			return nil, errUnsettled
 		}
-		list = t.kids
+		list, size = t.kids, len(t.kids)
 	default:
 		return nil, fmt.Errorf("%s has no elements", kindName(v))
 	}
@@ -507,8 +527,10 @@ func elementOf(v, i any) (any, error) {
 	switch {
 	case k != kindInt:
 		return nil, fmt.Errorf("an index is an integer, got %s", kindName(i))
-	case n < 0 || n >= int64(len(list)):
-		return nil, fmt.Errorf("index %d is outside an array of %d", n, len(list))
+	case n < 0 || n >= int64(size):
+		return nil, fmt.Errorf("index %d is outside an array of %d", n, size)
+	case list == nil:
+		return v.(series).at(int(n)), nil
 	}
 	return list[n], nil
 }
@@ -645,6 +667,8 @@ func (x *expr) call(s *scope) (any, error) {
 		switch t := a.(type) {
 		case []any:
 			return int64(len(t)), nil
+		case series:
+			return int64(t.count), nil
 		case *part:
 			if !t.table {
 				return int64(len(t.kids)), nil
@@ -720,13 +744,5 @@ func (x *expr) call(s *scope) (any, error) {
 	if count > maxRange {
 		return nil, fmt.Errorf("range of more than %d elements", maxRange)
 	}
-	// Its elements are charged before they are built
-	if err := s.spend(int(count)); err != nil {
-		return nil, err
-	}
-	out := make([]any, count)
-	for i := range out {
-		out[i] = int64(from + uint64(i)*step)
-	}
-	return out, nil
+	return series{from, step, int(count)}, nil
 }

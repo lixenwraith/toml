@@ -75,7 +75,7 @@ func kindOf(v any) kind {
 		return kindString
 	case map[string]any:
 		return kindTable
-	case []any, []map[string]any:
+	case []any, []map[string]any, series:
 		return kindArray
 	}
 	return kindOther
@@ -135,6 +135,7 @@ const (
 type node struct {
 	op      op
 	dynamic bool // opTable: a key is spelled from arguments
+	late    bool // an each under it computes a column: a fold reads it after its siblings
 	slot    int
 	size    int
 	height  int
@@ -668,7 +669,7 @@ func (c *compiler) table(t map[string]any, depth int, keep bool) (node, bool, er
 		if n.fields != nil {
 			n.fields[i] = f
 		}
-		n.size, n.height = n.size+f.node.size, max(n.height, f.node.height)
+		n.size, n.height, n.late = n.size+f.node.size, max(n.height, f.node.height), n.late || f.node.late
 	}
 	n.height++
 	switch {
@@ -685,11 +686,14 @@ func (c *compiler) table(t map[string]any, depth int, keep bool) (node, bool, er
 func invocation(fields []field) node {
 	n := node{op: opInvoke, elems: make([]node, 1, 2)}
 	for _, f := range fields {
-		switch f.key {
+		switch n.late = n.late || f.node.late; f.key {
 		case keyInvoke:
 			n.elems[0] = f.node
 		case keyEach:
 			n.elems = append(n.elems, f.node)
+			for i := range f.node.fields {
+				n.late = n.late || f.node.fields[i].node.op == opExpr
+			}
 		default:
 			n.fields = append(n.fields, f)
 		}
@@ -713,7 +717,7 @@ func (c *compiler) array(a []any, depth int) (node, bool, error) {
 		if n.elems != nil {
 			n.elems[i] = sub
 		}
-		n.size, n.height = n.size+sub.size, max(n.height, sub.height)
+		n.size, n.height, n.late = n.size+sub.size, max(n.height, sub.height), n.late || sub.late
 	}
 	n.height++
 	if n.elems == nil {
@@ -1304,15 +1308,22 @@ func (e *expander) compute(x *formula, c *call, d int) (any, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	r, ranged := v.(series)
 	n, h := measure(v)
 	switch {
+	case ranged:
+		n, h = r.count+1, 1
 	case h == 0:
 		return v, 0, e.spend(1)
-	case d+h > maxNesting:
+	}
+	if d+h > maxNesting {
 		return nil, 0, errNesting
 	}
 	if err := e.spend(n); err != nil {
 		return nil, 0, err
+	}
+	if ranged {
+		return r.build(), 1, nil
 	}
 	v, _ = clone(v)
 	return v, h, nil
@@ -1747,6 +1758,25 @@ type frame struct {
 	base int
 }
 
+// check is a computed value met before the parameters it reads were settled:
+// an expression, or a text holding one, its frame, and what stands in its place
+type check struct {
+	expr *formula
+	segs []segment
+	fr   frame
+	x    any
+	here bool
+}
+
+// What an expression reads of a parameter still free: nothing, so its value
+// waits for the rest of the body; its default, which the parameter is then held
+// to; or, once nothing more can bind it, its default or its type's zero
+const (
+	unsettled uint8 = iota
+	commit
+	final
+)
+
 type folder struct {
 	set     *Set
 	exp     expander // spends a budget of the fold's own
@@ -1766,8 +1796,11 @@ type folder struct {
 	void    int  // keys entered that hold a zero, or are left out for one
 	shut    int  // parts entered that are folded, whose own keys are not written
 	slots   []slot
-	trail   []int  // the slots bound, so a failed expansion of an each is undone
-	pool    []part // what read has yet to take: parts, their keys, their values
+	later   []check // computed values that wait for their body to bind its parameters
+	cols    []any   // the computed columns of the eaches being matched, nil for a written one
+	reading uint8   // what an expression reads of a parameter still free
+	trail   []int   // the slots bound, so a failed expansion of an each is undone
+	pool    []part  // what read has yet to take: parts, their keys, their values
 	keys    []string
 	kids    []any
 	seen    []bool
@@ -1846,9 +1879,121 @@ func (s *Set) Fold(v any) (any, error) {
 	return out, nil
 }
 
-// param is a parameter's value where the fold has settled one
+// param is a parameter as an expression reads it, where the fold has settled it
 func (f *folder) param(fr frame, i int) (any, error) {
+	v, err := f.settled(fr, i)
+	return reads(fr.m.params[i].kind, v), err
+}
+
+// settled is the value the fold holds for a parameter: what gives it, what it
+// is bound to, or for one still free what f.reading says
+func (f *folder) settled(fr frame, i int) (any, error) {
+	at := fr.base + i
+	switch s := f.slots[at]; {
+	case s.state == given:
+		return f.value(s.node, s.in)
+	case s.state == bound || s.state == plain || s.state == blank && f.reading == final:
+		return s.val, nil
+	case s.state != free || f.reading == unsettled:
+		return nil, errUnsettled
+	}
+	// One still free in a body's own each is what its elements bind, never a default
+	p := &fr.m.params[i]
+	switch required := fr.m.required>>i&1 != 0; {
+	case fr.base != 0:
+		return nil, errUnsettled
+	case required && f.reading == final:
+		return zero(p.kind), nil
+	case required:
+		return nil, errUnsettled
+	case f.reading == commit:
+		f.slots[at] = slot{state: given, node: &p.def}
+		f.trail = append(f.trail, at)
+	}
+	return f.value(&p.def, frame{})
+}
+
+// value is what a node gives a parameter an expression reads: a value, a
+// reference, an expression or a text, and nothing a body would have to build
+func (f *folder) value(n *node, fr frame) (any, error) {
+	switch n.op {
+	case opValue, opStatic:
+		return n.value, nil
+	case opArg:
+		return f.settled(fr, n.slot)
+	case opExpr:
+		return f.eval(n.expr, fr)
+	case opText:
+		var b strings.Builder
+		for i := range n.segs {
+			t, ok := f.piece(&n.segs[i], fr)
+			if !ok {
+				return nil, errUnsettled
+			}
+			b.WriteString(t)
+		}
+		return b.String(), nil
+	}
 	return nil, errUnsettled
+}
+
+func (f *folder) eval(x *formula, fr frame) (any, error) {
+	sc := scope{f: f, fr: fr}
+	return x.root.eval(&sc)
+}
+
+// compute is eval with a parameter still free read as how says
+func (f *folder) compute(x *formula, fr frame, how uint8) (any, error) {
+	was := f.reading
+	f.reading = how
+	v, err := f.eval(x, fr)
+	f.reading = was
+	return v, err
+}
+
+// is reports v, what an expression computed, is x, or with here false is a
+// zero value a key may leave out
+func (f *folder) is(v, x any, here bool) bool {
+	p, ok := v.(*part)
+	r, ranged := v.(series)
+	switch {
+	case ok && !here:
+		return f.zero(p)
+	case ok:
+		return f.equal(p, x)
+	case ranged:
+		// Its length is compared before any element is
+		q, _ := x.(*part)
+		ok = r.count == 0 && !here || q != nil && !q.table && len(q.kids) == r.count
+		for i := 0; i < r.count && ok && here; i++ {
+			ok = f.same(r.at(i), q.kids[i])
+		}
+		return ok
+	case !here:
+		return f.blank(v)
+	}
+	return f.same(v, x)
+}
+
+// judge settles the computed values that waited since mark, the texts first,
+// since a text may still bind a parameter an expression reads
+func (f *folder) judge(mark int, how uint8) bool {
+	ok, was := true, f.reading
+	f.reading = how
+	for pass := 0; pass < 2 && ok; pass++ {
+		for i := mark; i < len(f.later) && ok; i++ {
+			switch c := f.later[i]; {
+			case (c.segs != nil) != (pass == 0):
+			case c.segs != nil:
+				ok = f.text(c.segs, c.fr, c.x.(string), false)
+			default:
+				v, err := f.eval(c.expr, c.fr)
+				ok = err == nil && f.is(v, c.x, c.here)
+			}
+		}
+	}
+	f.reading, f.later = was, f.later[:mark]
+	return ok
 }
 
 // weight is the values a template holds
@@ -1857,6 +2002,14 @@ func (n *node) weight() int {
 		return n.size
 	}
 	w := 1
+	if n.expr != nil {
+		w += n.expr.terms
+	}
+	for i := range n.segs {
+		if x := n.segs[i].x; x != nil {
+			w += x.terms
+		}
+	}
 	for i := range n.elems {
 		w += n.elems[i].weight()
 	}
@@ -2001,9 +2154,10 @@ func (f *folder) table(p *part, keys uint64, d int) {
 			continue
 		}
 		root := f.enter(f.tables[i].m)
-		if f.match(&root.m.body, root, p, true) {
+		if f.match(&root.m.body, root, p, true) && f.judge(0, final) {
 			f.found(root, p.cost, 0, p.flat)
 		}
+		f.later = f.later[:0]
 		f.leave(root)
 	}
 	if p.fit = f.choose(p, 0, d); p.fit != nil {
@@ -2032,7 +2186,7 @@ func (f *folder) array(p *part, d int) {
 			}
 			root := f.enter(f.splices[i])
 			f.eager = 0
-			if to, ok := f.splice(&root.m.body, root, p.kids, pos, len(p.kids)); ok && to > pos {
+			if to, ok := f.splice(&root.m.body, root, p.kids, pos, len(p.kids)); ok && to > pos && f.judge(0, final) {
 				most, flat := 0, true
 				for _, k := range p.kids[pos:to] {
 					q, ok := k.(*part)
@@ -2040,6 +2194,7 @@ func (f *folder) array(p *part, d int) {
 				}
 				f.found(root, most, to, flat)
 			}
+			f.later = f.later[:0]
 			f.leave(root)
 			f.next[i] = pos + f.eager
 		}
@@ -2065,6 +2220,8 @@ func (f *folder) found(fr frame, most, to int, flat bool) {
 	for i := range m.params {
 		s, v := f.slots[fr.base+i], any(left)
 		switch required := m.required>>i&1 != 0; {
+		case s.state == given:
+			// held to its default by what computed from it
 		case s.state != free && (required || !f.match(&m.params[i].def, frame{}, s.val, s.state == bound)):
 			v = s.val
 		case s.state == free && required:
@@ -2212,10 +2369,14 @@ func (f *folder) enter(m *macro) frame {
 	return frame{m, base}
 }
 
+// leave closes a frame. Its slots stay while a computed value waits, which may
+// read them when it is judged.
 func (f *folder) leave(fr frame) {
+	if f.depth--; len(f.later) > 0 {
+		return
+	}
 	clear(f.slots[fr.base:])
 	f.slots = f.slots[:fr.base]
-	f.depth--
 }
 
 // invoke opens the frame of the macro an invocation in a body names, each
@@ -2286,9 +2447,14 @@ func (f *folder) match(n *node, fr frame, x any, here bool) bool {
 		return f.arg(fr, n.slot, x, here)
 	case opText:
 		s, ok := x.(string)
-		return ok && f.text(n.segs, fr, s)
+		return ok && f.text(n.segs, fr, s, true)
 	case opExpr:
-		return false
+		v, err := f.eval(n.expr, fr)
+		if err == errUnsettled && f.reading == unsettled {
+			f.later = append(f.later, check{expr: n.expr, fr: fr, x: x, here: here})
+			return true
+		}
+		return err == nil && f.is(v, x, here)
 	case opArray:
 		if here && (p == nil || p.table) {
 			return false
@@ -2407,7 +2573,8 @@ func zero(k kind) any {
 // fields matches a table: its fields under their keys, then those whose key is
 // spelled from arguments, and no key of the table left over. A field that is a
 // comparison goes before one that reads a table or an array, so a macro that
-// does not fit is refused before its long parts are read.
+// does not fit is refused before its long parts are read, and one whose each
+// computes a column last, when its siblings have bound what the column reads.
 func (f *folder) fields(n *node, fr frame, keys []string, kids []any, base, at int) bool {
 	// Fields and keys are both sorted, so a field's key is mostly the next one
 	found, next := 0, 0
@@ -2426,10 +2593,16 @@ func (f *folder) fields(n *node, fr frame, keys []string, kids []any, base, at i
 	if !n.dynamic && found < len(keys) {
 		return false
 	}
-	for _, deep := range [2]bool{false, true} {
+	for pass := range 3 {
 		for i := range n.fields {
 			fld := &n.fields[i]
-			if fld.segs != nil || deep != (fld.node.op >= opArray) {
+			rank := 0
+			if fld.node.late {
+				rank = 2
+			} else if fld.node.op >= opArray {
+				rank = 1
+			}
+			if fld.segs != nil || rank != pass {
 				continue
 			}
 			var x any
@@ -2459,14 +2632,14 @@ func (f *folder) fields(n *node, fr frame, keys []string, kids []any, base, at i
 func (f *folder) spelled(fld *field, fr frame, keys []string, kids []any, base int) bool {
 	at, mark := -1, len(f.trail)
 	for j, k := range keys {
-		if !f.seen[base+j] && f.text(fld.segs, fr, k) {
+		if !f.seen[base+j] && f.text(fld.segs, fr, k, false) {
 			if f.undo(mark); at >= 0 {
 				return false
 			}
 			at = j
 		}
 	}
-	if at < 0 || !f.text(fld.segs, fr, keys[at]) {
+	if at < 0 || !f.text(fld.segs, fr, keys[at], false) {
 		return false
 	}
 	f.seen[base+at] = true
@@ -2479,17 +2652,25 @@ func (f *folder) spelled(fld *field, fr frame, keys []string, kids []any, base i
 
 // text matches s against a template's text. With every reference known it is
 // the text they spell; one free reference takes what the text around it
-// leaves; more than one is a split nothing settles.
-func (f *folder) text(segs []segment, fr frame, s string) bool {
-	open := -1
+// leaves; more than one is a split nothing settles. An expression not settled
+// yet is solved by nothing: where wait allows, the text waits for it.
+func (f *folder) text(segs []segment, fr frame, s string, wait bool) bool {
+	whole, open := s, -1
 	for i := range segs {
-		if t, ok := f.piece(&segs[i], fr); !ok && open >= 0 {
+		t, ok := f.piece(&segs[i], fr)
+		switch {
+		case !ok && segs[i].x != nil:
+			if wait = wait && f.reading == unsettled; wait {
+				f.later = append(f.later, check{segs: segs, fr: fr, x: whole, here: true})
+			}
+			return wait
+		case !ok && open >= 0:
 			return false
-		} else if !ok {
+		case !ok:
 			open = i
-		} else if open < 0 && strings.HasPrefix(s, t) {
+		case open < 0 && strings.HasPrefix(s, t):
 			s = s[len(t):]
-		} else if open < 0 {
+		case open < 0:
 			return false
 		}
 	}
@@ -2502,9 +2683,6 @@ func (f *folder) text(segs []segment, fr frame, s string) bool {
 			return false
 		}
 		s = s[:len(s)-len(t)]
-	}
-	if segs[open].x != nil {
-		return false
 	}
 	var v any = s
 	switch k := fr.m.params[segs[open].slot].kind; k {
@@ -2524,10 +2702,18 @@ func (f *folder) text(segs []segment, fr frame, s string) bool {
 }
 
 // piece is the text a segment splices in, once it is known: its own, or its
-// parameter's value, a string, an integer or a boolean
+// parameter's or its expression's value, a string, an integer or a boolean
 func (f *folder) piece(seg *segment, fr frame) (string, bool) {
 	if seg.x != nil {
-		return "", false
+		v, err := f.eval(seg.x, fr)
+		switch v := v.(type) {
+		case string:
+			return v, err == nil
+		case bool:
+			return strconv.FormatBool(v), err == nil
+		}
+		i, _, k := number(v)
+		return strconv.FormatInt(i, 10), err == nil && k == kindInt
 	}
 	if seg.slot < 0 {
 		return seg.text, true
@@ -2631,10 +2817,32 @@ func (f *folder) splice(n *node, fr frame, kids []any, pos, end int) (int, bool)
 		}
 	case opStatic:
 		list, _ = n.value.([]any)
+	case opExpr:
+		// How many elements it gives is not known until it is computed
+		v, err := f.eval(n.expr, fr)
+		if r, ok := v.(series); ok {
+			for i := 0; i < r.count; i, pos = i+1, pos+1 {
+				if pos >= end || !f.same(r.at(i), kids[pos]) {
+					return pos, false
+				}
+			}
+			return pos, true
+		}
+		if p, ok := v.(*part); ok && !p.table {
+			v, list = nil, p.kids
+		} else if list, _ = v.([]any); list == nil && err == nil {
+			if pos >= end || !f.is(v, kids[pos], true) {
+				return pos, false
+			}
+			return pos + 1, true
+		}
+		if err != nil {
+			return pos, false
+		}
 	}
 	if list != nil {
 		for _, v := range list {
-			if pos >= end || !f.same(v, kids[pos]) {
+			if pos >= end || !f.is(v, kids[pos], true) {
 				return pos, false
 			}
 			pos++
@@ -2671,8 +2879,20 @@ func (f *folder) each(n *node, fr frame, kids []any, pos, end int) (int, bool) {
 	// those of them whose argument cannot be an array, fixed. A field's slot and
 	// its argument's, -1 unless loose, go on ints.
 	var each, loose, fixed uint64
-	count, open, at, arrays := -1, 0, len(f.ints), false
-	defer func() { f.ints = f.ints[:at] }()
+	count, open, at, arrays, cols := -1, 0, len(f.ints), false, len(f.cols)
+	defer func() { f.ints, f.cols = f.ints[:at], f.cols[:cols] }()
+	// A computed column is computed once, from what is settled by now: a
+	// parameter still free is held to its default, and one with none is not read
+	for i := range lists.fields {
+		var col any
+		if n, nf := f.resolve(&lists.fields[i].node, lf); n.op == opExpr {
+			var err error
+			if col, err = f.compute(n.expr, nf, commit); err != nil {
+				return pos, false
+			}
+		}
+		f.cols = append(f.cols, col)
+	}
 	for i := range lists.fields {
 		j, ok := in.m.slot(lists.fields[i].key)
 		if !ok || f.slots[in.base+j].state != free {
@@ -2680,7 +2900,7 @@ func (f *folder) each(n *node, fr frame, kids []any, pos, end int) (int, bool) {
 		}
 		each |= 1 << j
 		outer := -1
-		switch _, n := f.nth(&lists.fields[i].node, lf, 0); {
+		switch _, n := f.column(lists, lf, cols, i, 0); {
 		case n == isFree:
 			arg, fr := f.resolve(&lists.fields[i].node, lf)
 			if k := fr.m.params[arg.slot].kind; k == kindAny || k == kindArray {
@@ -2708,11 +2928,17 @@ func (f *folder) each(n *node, fr frame, kids []any, pos, end int) (int, bool) {
 	base, done, unset := len(f.vals), 0, loose
 	defer func() { f.vals = f.vals[:base] }()
 	for ; !known || done < count; done++ {
-		mark, blanks := len(f.trail), f.blanks
+		mark, blanks, waits, top := len(f.trail), f.blanks, len(f.later), len(f.slots)
 		for i := range lists.fields {
-			f.slots[f.ints[at+2*i]], _ = f.nth(&lists.fields[i].node, lf, done)
+			f.slots[f.ints[at+2*i]], _ = f.column(lists, lf, cols, i, done)
 		}
 		next, ok := f.splice(&in.m.body, in, kids, pos, end)
+		// What waited in this expansion is judged before the next binds its slots over
+		if ok = ok && f.judge(waits, unsettled); !ok {
+			f.later = f.later[:waits]
+		}
+		clear(f.slots[top:])
+		f.slots = f.slots[:top]
 		for i := 0; i < len(lists.fields) && ok; i++ {
 			if j := f.ints[at+2*i]; loose>>i&1 != 0 {
 				v := f.slots[j].val
@@ -2776,6 +3002,37 @@ const (
 	isShared = -1 - iota // what nth reports of a value that is no array
 	isFree
 )
+
+// column is nth for field i of an each whose computed columns stand at cols
+func (f *folder) column(lists *node, lf frame, cols, i, at int) (slot, int) {
+	var list []any
+	s := slot{state: plain}
+	switch col := f.cols[cols+i].(type) {
+	case nil:
+		return f.nth(&lists.fields[i].node, lf, at)
+	case series:
+		if at < col.count {
+			s.val = col.at(at)
+		}
+		return s, col.count
+	case []any:
+		list = col
+	case *part:
+		if s.state = bound; col.table {
+			s.val = col
+			return s, isShared
+		}
+		list = col.kids
+	default:
+		s.val = col
+		return s, isShared
+	}
+	if at >= len(list) {
+		return slot{}, len(list)
+	}
+	s.val = list[at]
+	return s, len(list)
+}
 
 // nth is what an each gives a parameter in its expansion i, and the length of
 // the array that comes from: isShared for a value every expansion takes,
