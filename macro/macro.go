@@ -210,6 +210,9 @@ func (s *Set) Define(doc map[string]any) (map[string]any, error) {
 	names := sortedKeys(table)
 	waiting := map[string]*macro{} // those over a base, until it is built
 	for _, name := range names {
+		if !validName(name) {
+			return nil, fmt.Errorf("macro %s: not a usable name", quote(name))
+		}
 		if _, dup := s.macros[name]; dup {
 			return nil, fmt.Errorf("macro %s is defined twice", quote(name))
 		}
@@ -339,6 +342,9 @@ func (m *macro) build(def map[string]any, base *macro) error {
 			return fmt.Errorf("default for %s: want %s, got %s", quote(key), kindNames[p.kind], kindName(defaults[key]))
 		}
 		n, _, err := c.compile(defaults[key], 0)
+		if err == nil && n.op == opInvoke && len(n.elems) > 1 {
+			err = errEachValue // a default is one value wherever it is used
+		}
 		if err != nil {
 			return at(at(err, key), "defaults")
 		}
@@ -350,8 +356,10 @@ func (m *macro) build(def map[string]any, base *macro) error {
 	c.template = true
 	if base == nil {
 		n, _, err := c.compile(def["body"], 0)
-		m.body = n
-		return at(err, "body")
+		if m.body = n; err != nil {
+			return at(err, "body")
+		}
+		return c.unused(params)
 	}
 	m.body = node{op: opInvoke, elems: []node{{op: opValue, value: base.name, size: 1}}, fields: make([]field, len(base.names))}
 	for slot, key := range base.names {
@@ -373,6 +381,16 @@ func (m *macro) build(def map[string]any, base *macro) error {
 			return at(in(fmt.Errorf("argument %s: want %s, got %s", quote(key), kindNames[k], kindName(v)), base.name), "with")
 		}
 		f.node = n
+	}
+	return c.unused(params)
+}
+
+// unused refuses a parameter a definition declares and no template of it names
+func (c *compiler) unused(declared map[string]any) error {
+	for _, key := range sortedKeys(declared) {
+		if slot, _ := c.m.slot(key); c.used>>slot&1 == 0 {
+			return fmt.Errorf("parameter %s is never used", quote(key))
+		}
 	}
 	return nil
 }
@@ -416,6 +434,7 @@ func (m *macro) adopt(base *macro, with map[string]any) error {
 type compiler struct {
 	m        *macro
 	template bool
+	used     uint64 // the slots a template names
 }
 
 // compile reads v. plain reports a node that is v as written, so that the value
@@ -475,6 +494,7 @@ func (c *compiler) parse(s string) ([]segment, error) {
 			if !ok {
 				return nil, fmt.Errorf("undeclared parameter %s", quote(name))
 			}
+			c.used |= 1 << slot
 			if lit.Len() > 0 {
 				segs = append(segs, segment{text: lit.String(), slot: -1})
 				lit.Reset()
@@ -1018,10 +1038,14 @@ func (e *expander) use(c *call, slot, d int, place bool) (v any, h int, err erro
 	if c.given&(1<<slot) != 0 {
 		a := e.args[c.base+slot]
 		v, h = a.v, a.h
-	} else if def := &c.m.params[slot].def; def.op == opValue || def.op == opStatic {
-		v, h = def.value, def.height
+	} else if p := &c.m.params[slot]; p.def.op == opValue || p.def.op == opStatic {
+		v, h = p.def.value, p.def.height
 	} else {
-		return e.inst(def, nil, d) // a default that invokes, expanded for this use
+		// A default that invokes is expanded for this use, to one value
+		if v, h, err = e.inst(&p.def, nil, d); err == nil && !p.kind.holds(v) {
+			err = fmt.Errorf("default for %s: want %s, got %s", quote(c.m.names[slot]), kindNames[p.kind], kindName(v))
+		}
+		return v, h, err
 	}
 	if !place {
 		return v, h, nil
@@ -1088,9 +1112,6 @@ func (e *expander) instArray(n *node, c *call, d int) (any, int, error) {
 		switch el := &n.elems[i]; {
 		case el.op == opInvoke:
 			_, xh, err = e.invokeNode(el, c, d+1, &out)
-		case el.op == opArg && c.given&(1<<el.slot) == 0 && c.m.params[el.slot].def.op == opInvoke:
-			// A default that invokes expands where it is used, here as an element
-			_, xh, err = e.invokeNode(&c.m.params[el.slot].def, nil, d+1, &out)
 		case el.op == opTable && el.dynamic:
 			var t map[string]any
 			if t, xh, err = e.instTable(el, c, d+1); err != nil {
@@ -1297,7 +1318,6 @@ var (
 // given by the node an invocation or a default wrote, read in its own frame
 type slot struct {
 	state uint8
-	def   bool // given by the parameter's default
 	val   any
 	node  *node
 	in    frame
@@ -1630,7 +1650,7 @@ func (f *folder) found(fr frame, most, to int, flat bool) {
 	for i := range m.params {
 		s, v := f.slots[fr.base+i], any(left)
 		switch required := m.required>>i&1 != 0; {
-		case s.state != free && (required || !f.defaulted(&m.params[i], s.val, s.state == bound)):
+		case s.state != free && (required || !f.match(&m.params[i].def, frame{}, s.val, s.state == bound)):
 			v = s.val
 		case s.state == free && required:
 			v = zero(m.params[i].kind)
@@ -1653,16 +1673,6 @@ func (f *folder) found(fr frame, most, to int, flat bool) {
 	}
 	c.args = f.args[at:]
 	f.fits = append(f.fits, c)
-}
-
-// defaulted reports v is what leaving the argument out gives, or with here
-// false that any zero is. An array is not where the default invokes: as an
-// array's element that would be spliced.
-func (f *folder) defaulted(p *param, v any, here bool) bool {
-	if a, ok := v.(*part); ok && !a.table && p.def.op == opInvoke {
-		return false
-	}
-	return f.match(&p.def, frame{}, v, here)
 }
 
 // choose takes the fit found for p, or for its elements from pos, that saves
@@ -1825,7 +1835,7 @@ func (f *folder) defaults(in frame, each uint64) bool {
 			if in.m.required>>i&1 != 0 {
 				return false
 			}
-			*s = slot{state: given, def: true, node: &in.m.params[i].def}
+			*s = slot{state: given, node: &in.m.params[i].def}
 		}
 	}
 	return true
@@ -2143,10 +2153,6 @@ func (f *folder) elements(n *node, fr frame, kids []any, pos, end int) (int, boo
 		el, in, ok := &n.elems[i], fr, false
 		if el.op != opInvoke {
 			rest--
-		}
-		// A default that invokes expands where it is used, here as an element
-		if s := f.slots; el.op == opArg && s[fr.base+el.slot].def && s[fr.base+el.slot].node.op == opInvoke {
-			el, in = s[fr.base+el.slot].node, frame{}
 		}
 		switch {
 		case el.op == opInvoke:

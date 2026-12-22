@@ -167,7 +167,7 @@ a = { macro = "M", each = { y = [1, 2] } }`, `each expands only inside an array`
 		{"each lengths", `
 [macros.M]
 params = { y = "int", z = "int" }
-body = "${y}"
+body = ["${y}", "${z}"]
 [x]
 a = [{ macro = "M", each = { y = [1, 2], z = [1] } }]`, `has 1 elements, the others 2`},
 		{"table spliced into text", `
@@ -191,6 +191,37 @@ body = 1`, `default for "y": want int, got string`},
 [macros.M]
 params = { each = "int" }
 body = 1`, `parameter "each": not a usable name`},
+		{"unused parameter", `
+[macros.M]
+params = { y = "int", z = "int" }
+body = "${y}"`, `macro "M": parameter "z" is never used`},
+		{"unused parameter of a macro over a base", `
+[macros.B]
+params = { y = "int" }
+body = "${y}"
+[macros.M]
+base = "B"
+params = { z = "int" }
+with = { y = 1 }`, `macro "M": parameter "z" is never used`},
+		{"a name that is no identifier", `
+[macros."a-b"]
+body = 1`, `macro "a-b": not a usable name`},
+		{"a default holding each", `
+[macros.N]
+body = 1
+[macros.M]
+params = { p = "any" }
+defaults = { p = { macro = "N", each = { q = [1] } } }
+body = ["${p}"]`, `defaults.p: each expands only inside an array`},
+		{"a default expanding to another type", `
+[macros.Two]
+body = [1, 2]
+[macros.M]
+params = { p = "table" }
+defaults = { p = { macro = "Two" } }
+body = { v = "${p}" }
+[x]
+a = { macro = "M" }`, `default for "p": want table, got array`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -351,10 +382,11 @@ func TestABudgetBoundsTheExpansionsGivenIt(t *testing.T) {
 	}
 }
 
-// A default is written once and expands where it is used: as a value there, and
-// as an array's element spliced in like an invocation written there. Its type
-// is checked as written, so one that invokes is a table.
-func TestADefaultThatInvokesExpandsWhereItIsUsed(t *testing.T) {
+// A default that invokes is one value wherever its parameter is used: as a
+// value, as an array's element and through a macro over a base, as the same
+// invocation given as an argument is. Its type is checked as written, so it is
+// a table's or any's, and again as it expands.
+func TestADefaultThatInvokesIsOneValue(t *testing.T) {
 	got := expand(t, `
 [macros.White]
 body = [255, 255, 255]
@@ -364,14 +396,16 @@ params = { rgb = "any" }
 defaults = { rgb = { macro = "White" } }
 body = { color = "${rgb}", spread = [0, "${rgb}"] }
 
+[macros.Over]
+base = "Flash"
+
 [states]
-A = { macro = "Flash" }
+default = { macro = "Flash" }
+over = { macro = "Over" }
+argument = { macro = "Flash", rgb = { macro = "White" } }
 `)
-	equal(t, got, `
-[states.A]
-color = [255, 255, 255]
-spread = [0, 255, 255, 255]
-`)
+	const one = "color = [255, 255, 255]\nspread = [0, [255, 255, 255]]\n"
+	equal(t, got, "[states.default]\n"+one+"[states.over]\n"+one+"[states.argument]\n"+one)
 }
 
 // A document built in Go may hold any integer type where the parser gives int64
@@ -571,18 +605,6 @@ func TestABaseIsALiteralNameCheckedWhenRead(t *testing.T) {
 	refuse(t, await+"[macros.M]\nbase = \"Awaits\"\n", `macro "M": unknown base "Awaits"`)
 	refuse(t, await+"[macros.M]\nbase = [\"Await\"]\n", `macro "M": base must be a macro's name`)
 	refuse(t, "[macros.M]\nbase = \"${x}\"\nparams = { x = \"string\" }\n", `macro "M": unknown base "${x}"`)
-	got := expand(t, `
-[macros."a$b"]
-params = { n = "int" }
-body = { n = "${n}" }
-
-[macros.M]
-base = "a$b"
-
-[states]
-A = { macro = "M", n = 1 }
-`)
-	equal(t, got, "[states]\nA = { n = 1 }\n")
 }
 
 func TestWithHoldsOnlyArgumentsOfTheBase(t *testing.T) {
@@ -827,13 +849,15 @@ func TestAMacroIsNotItsOwnBase(t *testing.T) {
 }
 
 func TestTheParameterBoundCountsAllOfAMacroOverABase(t *testing.T) {
-	var b strings.Builder
-	b.WriteString("[macros.B]\nbody = 1\n[macros.B.params]\n")
+	var b, body strings.Builder
+	b.WriteString("[macros.B.params]\n")
+	body.WriteString("[macros.B.body]\n")
 	for i := range maxParams {
 		b.WriteString("p" + strconv.Itoa(i) + " = \"int\"\n")
+		body.WriteString("p" + strconv.Itoa(i) + " = \"${p" + strconv.Itoa(i) + "}\"\n")
 	}
-	base := b.String()
-	if _, err := ExpandDocument(parse(t, base+"[macros.M]\nbase = \"B\"\nparams = { p0 = \"string\" }\nwith = { p0 = 1 }\n")); err != nil {
+	base := b.String() + body.String()
+	if _, err := ExpandDocument(parse(t, base+"[macros.M]\nbase = \"B\"\nparams = { p0 = \"int\" }\nwith = { p0 = \"${p0}\" }\n")); err != nil {
 		t.Fatalf("64 parameters, one its own under a name with sets: %v", err)
 	}
 	refuse(t, base+"[macros.M]\nbase = \"B\"\nparams = { own = \"int\" }\n", `macro "M": more than 64 parameters`)
@@ -842,13 +866,16 @@ func TestTheParameterBoundCountsAllOfAMacroOverABase(t *testing.T) {
 // An open parameter costs its macro what a declared one does and its document
 // nothing: 40000 definitions of two lines over a base of 64 would hold 850 MB
 func TestTheParametersBasesLeaveOpenAreBounded(t *testing.T) {
-	var b, fixed strings.Builder
-	b.WriteString("[macros.B]\nbody = 1\n[macros.B.params]\n")
+	var b, body, fixed strings.Builder
+	b.WriteString("[macros.B.params]\n")
+	body.WriteString("[macros.B.body]\n")
 	fixed.WriteString("[macros.Fixed]\nbase = \"M0\"\n[macros.Fixed.with]\n")
 	for i := range maxParams {
 		b.WriteString("p" + strconv.Itoa(i) + " = \"int\"\n")
+		body.WriteString("p" + strconv.Itoa(i) + " = \"${p" + strconv.Itoa(i) + "}\"\n")
 		fixed.WriteString("p" + strconv.Itoa(i) + " = 1\n")
 	}
+	b.WriteString(body.String())
 	for i := range maxOpen / maxParams {
 		fmt.Fprintf(&b, "[macros.M%d]\nbase = \"B\"\n", i)
 	}
@@ -1330,8 +1357,8 @@ base = "Drum"
 with = { instr = "kick" }
 
 [macros.Pair]
-params = { k = "int", j = "int", spare = "int" }
-body = { kind = "x", n = 1, inner = { k = "${k}", j = "${j}" } }
+params = { k = "int", j = "int", n = "int" }
+body = { kind = "x", n = "${n}", inner = { k = "${k}", j = "${j}" } }
 
 [macros.Wrap]
 params = { t = "table" }
@@ -1568,7 +1595,7 @@ func FuzzFold(f *testing.F) {
 	f.Add("[macros.M]\nparams = { k = \"string\", v = \"any\" }\ndefaults = { v = 0 }\nbody = { \"p_${k}\" = \"${v}\", name = \"${k}Fg\", n = 0 }\n[[x]]\nmacro = \"M\"\nk = \"a\"\nv = [{ macro = \"M\", k = \"b\" }]\n")
 	f.Add("[macros.A]\nbase = \"B\"\nparams = { b = \"int\" }\ndefaults = { a = 1 }\nwith = { b = [\"${b}\", { macro = \"C\" }] }\n[macros.B]\nparams = { a = \"int\", b = \"any\", c = \"table\" }\ndefaults = { c = { macro = \"C\" } }\nbody = { a = \"${a}\", b = \"${b}\", c = [\"${c}\"] }\n[macros.C]\nbase = \"B\"\nwith = { a = 2, b = {}, c = {} }\n[[x]]\nmacro = \"A\"\nb = 3\n")
 	f.Add("[macros.Hit]\nparams = { pos = \"int\", vel = \"any\" }\nbody = { pos = \"${pos}\", vel = \"${vel}\" }\n[macros.Drum]\nparams = { pos = \"array\", vel = \"any\", lists = \"table\" }\ndefaults = { lists = { pos = [9], vel = { k = [1] } } }\nbody = [{ macro = \"Hit\", each = { pos = \"${pos}\", vel = \"${vel}\" } }, { macro = \"Hit\", each = \"${lists}\" }]\n[x]\na = [{ macro = \"Drum\", each = { pos = [[0, 4]], vel = 0.5 } }, { macro = \"Drum\", pos = [2], vel = [0.25] }]\n")
-	f.Add("[macros.Z]\nparams = { a = \"int\", v = \"float\", p = \"any\" }\ndefaults = { p = false }\nbody = { A = \"${v}\", B = \"${p}\", C = [\"${p}\"] }\n[x]\ny = [{}, { C = [false] }]\n")
+	f.Add("[macros.Z]\nparams = { v = \"float\", p = \"any\" }\ndefaults = { p = false }\nbody = { A = \"${v}\", B = \"${p}\", C = [\"${p}\"] }\n[x]\ny = [{}, { C = [false] }]\n")
 	f.Add(bank(2))
 	f.Fuzz(func(t *testing.T, src string) {
 		doc, err := toml.NewParser([]byte(src)).Parse()

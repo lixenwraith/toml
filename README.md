@@ -250,7 +250,8 @@ doc, err = set.ExpandIn(&b, doc)
 
 A macro is data in the document, expanded on the parsed tree between `Parse`
 and `Decode`, so nothing downstream of decoding sees anything but plain tables.
-A macro is a `[macros.<Name>]` table:
+A macro is a `[macros.<Name>]` table, its name letters, digits and `_`, the
+first no digit:
 
 - `params`: parameter name to type: `int`, `float` (an integer is accepted),
   `bool`, `string`, `table`, `array` or `any`; `macro` and `each` are reserved.
@@ -303,9 +304,11 @@ instr = "lead"
 event = [{ macro = "Note", each = { pos = [0, 4, 8], deg = [0, 2, 4], vel = 0.8 } }]
 ```
 
-A default is checked as written and expands where it is used, so one that
-invokes is a `table` or `any` parameter's. A document built in Go may hold any
-integer or float type where the parser gives `int64` and `float64`.
+A default is checked as written, so one that invokes is a `table` or `any`
+parameter's. It expands when its parameter is used and is one value there, as
+the same invocation given as an argument is, checked again against the
+parameter's type; one that holds `each` is refused. A document built in Go may
+hold any integer or float type where the parser gives `int64` and `float64`.
 
 A macro that is one invocation of another is written over it: `base` names the
 other, `with` holds the arguments it fixes.
@@ -357,9 +360,10 @@ with = { pos = ["${beat}"], deg = ["${deg}"] }
   `body`. An open parameter left out is so passed its default, and one that
   invokes expands there.
 
-Definitions are checked when read: an unknown key, an unknown type, a default of
-the wrong type, a `${name}` naming no parameter and a `base` or `with` breaking
-a rule above are errors before any use. A body is read once, into the template
+Definitions are checked when read: a name that is no identifier, an unknown
+key, an unknown type, a default of the wrong type, a `${name}` naming no
+parameter, a parameter the definition declares and no `${name}` of it names,
+and a `base` or `with` breaking a rule above are errors before any use. A body is read once, into the template
 every invocation instantiates, so an expansion costs what it reads and writes:
 the document, and the values it writes. Expansion is a pure function of the
 documents given, so equal bytes expand to equal trees.
