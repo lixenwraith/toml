@@ -127,6 +127,7 @@ const (
 	opArray
 	opTable
 	opInvoke // a table holding the macro key: elems are its name, then its each
+	opExpr   // "${a + b}": a value computed from arguments
 )
 
 // node is a value of a body as an invocation instantiates it; size and height
@@ -138,6 +139,7 @@ type node struct {
 	size    int
 	height  int
 	value   any
+	expr    *formula
 	segs    []segment
 	elems   []node
 	fields  []field // sorted by key as written
@@ -151,7 +153,8 @@ type field struct {
 
 type segment struct {
 	text string
-	slot int // the parameter spliced in, -1 for text
+	slot int      // the parameter spliced in, -1 for text
+	x    *formula // an expression spliced in, its slot -1
 }
 
 // Set holds the macros a group of documents may invoke. The zero value is an
@@ -561,14 +564,17 @@ func (c *compiler) text(s string) (node, bool, error) {
 		return node{}, false, err
 	case len(segs) > 1:
 		return node{op: opText, segs: segs}, false, nil
+	case segs[0].x != nil:
+		return node{op: opExpr, expr: segs[0].x}, false, nil
 	case segs[0].slot < 0:
 		return node{op: opValue, value: segs[0].text, size: 1}, false, nil
 	}
 	return node{op: opArg, slot: segs[0].slot}, false, nil
 }
 
-// parse splits a template into text and references, ${name} or $name, the
-// longest name that follows; $$ is a literal $
+// parse splits a template into text and what is spliced in: a reference,
+// ${name} or $name, the longest name that follows, or the expression any
+// other ${...} holds; $$ is a literal $
 func (c *compiler) parse(s string) ([]segment, error) {
 	var segs []segment
 	var lit strings.Builder
@@ -583,34 +589,35 @@ func (c *compiler) parse(s string) ([]segment, error) {
 			i += 2
 			continue
 		}
-		name, end := "", i+1
-		if strings.HasPrefix(s[i:], "${") {
-			closed := strings.IndexByte(s[i:], '}')
-			if closed < 0 {
-				return nil, errors.New("unterminated ${")
-			}
-			name, end = s[i+2:i+closed], i+closed+1
-			if !validName(name) {
-				return nil, fmt.Errorf("%s does not name a parameter", quote(s[i:end]))
-			}
-		} else {
-			for end < len(s) && nameByte(s[end], end > i+1) {
-				end++
-			}
-			if name = s[i+1 : end]; name == "" {
-				return nil, errors.New("a literal $ is written $$")
-			}
+		seg, end := segment{slot: -1}, i+1
+		for end < len(s) && nameByte(s[end], end > i+1) {
+			end++
 		}
-		slot, ok := c.m.slot(name)
-		if !ok {
-			return nil, fmt.Errorf("undeclared parameter %s", quote(name))
+		name := s[i+1 : end]
+		if braced := strings.HasPrefix(s[i:], "${"); braced {
+			if closed := strings.IndexByte(s[i:], '}'); closed > 0 && validName(s[i+2:i+closed]) {
+				name, end = s[i+2:i+closed], i+closed+1
+			} else {
+				var err error
+				if seg.x, end, err = c.formula(s, i+2); err != nil {
+					return nil, err
+				}
+			}
+		} else if name == "" {
+			return nil, errors.New("a literal $ is written $$")
 		}
-		c.used |= 1 << slot
+		if seg.x == nil {
+			slot, ok := c.m.slot(name)
+			if !ok {
+				return nil, fmt.Errorf("undeclared parameter %s", quote(name))
+			}
+			seg.slot, c.used = slot, c.used|1<<slot
+		}
 		if lit.Len() > 0 {
 			segs = append(segs, segment{text: lit.String(), slot: -1})
 			lit.Reset()
 		}
-		segs = append(segs, segment{slot: slot})
+		segs = append(segs, seg)
 		i = end
 	}
 	if lit.Len() > 0 || len(segs) == 0 {
@@ -636,7 +643,7 @@ func (c *compiler) table(t map[string]any, depth int, keep bool) (node, bool, er
 			if err != nil {
 				return n, false, at(err, k)
 			}
-			if plain = false; len(segs) == 1 && segs[0].slot < 0 {
+			if plain = false; len(segs) == 1 && segs[0].slot < 0 && segs[0].x == nil {
 				f.key = segs[0].text
 			} else {
 				f.segs, n.dynamic = segs, true
@@ -1279,6 +1286,38 @@ func (e *expander) pass(n *node, f *call, d int) (any, int, error) {
 	return e.inst(n, f, d)
 }
 
+// eval computes a body's expression for call c, charging what it computes
+func (e *expander) eval(x *formula, c *call, d int) (any, error) {
+	sc := scope{e: e, c: *c, d: d}
+	v, err := x.root.eval(&sc)
+	if err != nil {
+		return nil, fmt.Errorf("expression %s: %w", quote(x.text), err)
+	}
+	return v, nil
+}
+
+// compute is eval for a value that stands at depth d of the result or is an
+// argument: a scalar charged as one value, a table or an array copied, so no
+// two places share one, its values charged first and its nesting checked
+func (e *expander) compute(x *formula, c *call, d int) (any, int, error) {
+	v, err := e.eval(x, c, d)
+	if err != nil {
+		return nil, 0, err
+	}
+	n, h := measure(v)
+	switch {
+	case h == 0:
+		return v, 0, e.spend(1)
+	case d+h > maxNesting:
+		return nil, 0, errNesting
+	}
+	if err := e.spend(n); err != nil {
+		return nil, 0, err
+	}
+	v, _ = clone(v)
+	return v, h, nil
+}
+
 func (e *expander) put(c *call, slot int, v any, h int) error {
 	if k := c.m.params[slot].kind; !k.holds(v) {
 		return fmt.Errorf("argument %s: want %s, got %s", quote(c.m.names[slot]), kindNames[k], kindName(v))
@@ -1444,6 +1483,8 @@ func (e *expander) inst(n *node, c *call, d int) (any, int, error) {
 			return nil, 0, err
 		}
 		return s, 0, e.spend(1)
+	case opExpr:
+		return e.compute(n.expr, c, d)
 	case opArray:
 		return e.instArray(n, c, d)
 	case opTable:
@@ -1528,18 +1569,23 @@ func (e *expander) instTable(n *node, c *call, d int) (map[string]any, int, erro
 	return out, h + 1, nil
 }
 
-// text splices arguments into a template's text: each a string, an integer or
-// a boolean
+// text splices arguments and what expressions compute into a template's text:
+// each a string, an integer or a boolean
 func (e *expander) text(segs []segment, c *call) (string, error) {
 	var b strings.Builder
 	for i := range segs {
 		s := &segs[i]
-		if s.slot < 0 {
+		if s.slot < 0 && s.x == nil {
 			b.WriteString(s.text)
 			continue
 		}
-		v := c.m.params[s.slot].value
-		if c.given&(1<<s.slot) != 0 {
+		var v any
+		if s.x != nil {
+			var err error
+			if v, err = e.eval(s.x, c, 0); err != nil {
+				return "", err
+			}
+		} else if v = c.m.params[s.slot].value; c.given&(1<<s.slot) != 0 {
 			v = e.args[c.base+s.slot].v
 		}
 		switch v := v.(type) {
@@ -1550,7 +1596,9 @@ func (e *expander) text(segs []segment, c *call) (string, error) {
 		case bool:
 			b.WriteString(strconv.FormatBool(v))
 		default:
-			if kindOf(v) != kindInt {
+			if kindOf(v) != kindInt && s.x != nil {
+				return "", fmt.Errorf("expression %s: a %s cannot be part of a string", quote(s.x.text), kindName(v))
+			} else if kindOf(v) != kindInt {
 				return "", fmt.Errorf("%s argument %s cannot be part of a string", kindName(v), quote(c.m.names[s.slot]))
 			}
 			fmt.Fprint(&b, v)
@@ -1796,6 +1844,11 @@ func (s *Set) Fold(v any) (any, error) {
 	}
 	out, _ := clone(v)
 	return out, nil
+}
+
+// param is a parameter's value where the fold has settled one
+func (f *folder) param(fr frame, i int) (any, error) {
+	return nil, errUnsettled
 }
 
 // weight is the values a template holds
@@ -2234,6 +2287,8 @@ func (f *folder) match(n *node, fr frame, x any, here bool) bool {
 	case opText:
 		s, ok := x.(string)
 		return ok && f.text(n.segs, fr, s)
+	case opExpr:
+		return false
 	case opArray:
 		if here && (p == nil || p.table) {
 			return false
@@ -2448,6 +2503,9 @@ func (f *folder) text(segs []segment, fr frame, s string) bool {
 		}
 		s = s[:len(s)-len(t)]
 	}
+	if segs[open].x != nil {
+		return false
+	}
 	var v any = s
 	switch k := fr.m.params[segs[open].slot].kind; k {
 	case kindInt, kindFloat:
@@ -2468,6 +2526,9 @@ func (f *folder) text(segs []segment, fr frame, s string) bool {
 // piece is the text a segment splices in, once it is known: its own, or its
 // parameter's value, a string, an integer or a boolean
 func (f *folder) piece(seg *segment, fr frame) (string, bool) {
+	if seg.x != nil {
+		return "", false
+	}
 	if seg.slot < 0 {
 		return seg.text, true
 	}
