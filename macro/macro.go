@@ -283,11 +283,11 @@ func (s *Set) Define(doc map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("macro %s: not a usable name", quote(name))
 		}
 		if _, dup := s.macros[name]; dup {
-			return nil, fmt.Errorf("macro %s is defined twice", quote(name))
+			return nil, in(errors.New("defined twice"), name)
 		}
 		m, err := define(name, table[name])
 		if err != nil {
-			return nil, fmt.Errorf("macro %s: %w", quote(name), err)
+			return nil, in(err, name)
 		}
 		if m.part == "with" {
 			waiting[name] = m
@@ -307,18 +307,18 @@ func (s *Set) Define(doc map[string]any) (map[string]any, error) {
 		for _, m := range slices.Backward(chain) {
 			base := s.macros[m.base]
 			if _, here := table[m.base]; base == nil && here {
-				return nil, fmt.Errorf("macro %s is its own base through %s", quote(m.base), quote(m.name))
+				return nil, in(fmt.Errorf("its own base through %s", quote(m.name)), m.base)
 			} else if base == nil {
-				return nil, fmt.Errorf("macro %s: unknown base %s", quote(m.name), quote(m.base))
+				return nil, in(fmt.Errorf("unknown base %s", quote(m.base)), m.name)
 			}
 			def := table[m.name].(map[string]any)
 			if err := m.build(def, base); err != nil {
-				return nil, fmt.Errorf("macro %s: %w", quote(m.name), err)
+				return nil, in(err, m.name)
 			}
 			with, _ := def["with"].(map[string]any)
 			open := len(base.names) - len(with)
 			if open > maxOpen-s.open {
-				return nil, fmt.Errorf("macro %s: bases leave more than %d parameters open", quote(m.name), maxOpen)
+				return nil, in(fmt.Errorf("bases leave more than %d parameters open", maxOpen), m.name)
 			}
 			s.open += open
 			s.macros[m.name] = m
@@ -847,7 +847,7 @@ func (s *Set) Check() error {
 			}
 		}
 		if err != nil {
-			return fmt.Errorf("macro %s: %w", quote(name), err)
+			return in(err, name)
 		}
 	}
 	// A macro whose body invokes it again by name, each aside, never expands
@@ -866,7 +866,7 @@ func (s *Set) Check() error {
 				}
 				spelled = append(spelled, spell(link))
 			}
-			return fmt.Errorf("macro %s invokes itself through %s", quote(name), strings.Join(spelled, " → "))
+			return in(fmt.Errorf("invokes itself through %s", strings.Join(spelled, " → ")), name)
 		case 2:
 			return nil
 		}
@@ -1103,10 +1103,7 @@ func (s *Set) expand(b *Budget, doc map[string]any, o *Origin) (map[string]any, 
 	e := expander{set: s, limit: cmp.Or(b.Max, DefaultMaxValues), spent: b.Spent}
 	out, _, err := e.walk(doc, 0, o)
 	if b.Spent = e.spent; err != nil {
-		if _, ok := err.(*pathError); !ok {
-			err = &pathError{err: err}
-		}
-		return nil, err
+		return nil, in(err, "")
 	}
 	table, ok := out.(map[string]any)
 	if !ok {
@@ -1364,7 +1361,7 @@ func (e *expander) open(name any) (*macro, error) {
 		for i, name := range e.stack {
 			chain[i] = spell(name)
 		}
-		return nil, fmt.Errorf("macro %s invokes itself through %s", quote(s), strings.Join(chain, " → "))
+		return nil, in(fmt.Errorf("invokes itself through %s", strings.Join(chain, " → ")), s)
 	case len(e.stack) >= maxDepth:
 		return nil, fmt.Errorf("macros nest deeper than %d", maxDepth)
 	}
@@ -3630,50 +3627,58 @@ func number(v any) (int64, float64, kind) {
 	return 0, 0, kindOther
 }
 
-// pathError is an error and where it happened, a step added by each value the
-// expansion leaves on its way out, so a path costs nothing until one is shown
-type pathError struct {
-	steps []step // innermost first
-	err   error
+// Error is a fault and where it stands: at Path of the document, or of the
+// definition of Macro where one is named. A step of Path is a key, a string,
+// or the index of an array's element as written, an int. Err is what is wrong
+// there: an *Error in its turn where the invocation at Path met a fault of its
+// macro's, which with no Path is the macro as invoked.
+type Error struct {
+	Macro string
+	Path  []any
+	Err   error
 }
 
-// step is a key, an array index when indexed, or the macro whose body the
-// steps inside it are in
-type step struct {
-	key     string
-	index   int
-	indexed bool
-	macro   bool
-}
+func (e *Error) Unwrap() error { return e.Err }
 
-func (e *pathError) Unwrap() error { return e.err }
+// entered is a macro's name among the steps of a path
+type entered string
 
 // Error names the invocation path through every macro involved:
 // states.A: macro "M": body.on_enter[0]: unknown macro "N". A path of more than
 // maxSteps steps shows its outer and inner halves.
-func (e *pathError) Error() string {
+func (e *Error) Error() string {
+	var steps []any
+	var cause error
+	for f := e; f != nil; f, _ = cause.(*Error) {
+		if f.Macro != "" {
+			steps = append(steps, entered(f.Macro))
+		}
+		steps, cause = append(steps, f.Path...), f.Err
+	}
 	var b strings.Builder
 	keys := 0 // steps of the path being spelled
-	for i := len(e.steps) - 1; i >= 0; i-- {
-		if cut := len(e.steps) - maxSteps; cut > 0 && i == len(e.steps)-maxSteps/2-1 {
+	for i := 0; i < len(steps); i++ {
+		if len(steps) > maxSteps && i == maxSteps/2 {
 			b.WriteString(" ... ")
-			i, keys = maxSteps/2-1, 0
+			i, keys = len(steps)-maxSteps/2, 0
 		}
-		switch s := e.steps[i]; {
-		case s.macro:
-			if b.Len() == 0 {
-				b.WriteString("document")
+		switch s := steps[i].(type) {
+		case entered:
+			if b.Len() > 0 {
+				b.WriteString(": ")
+			} else if e.Macro == "" {
+				b.WriteString("document: ")
 			}
-			b.WriteString(": macro " + quote(s.key) + ": ")
+			b.WriteString("macro " + quote(string(s)) + ": ")
 			keys = 0
-		case s.indexed:
-			b.WriteString("[" + strconv.Itoa(s.index) + "]")
+		case int:
+			b.WriteString("[" + strconv.Itoa(s) + "]")
 			keys++
-		default:
+		case string:
 			if keys > 0 {
 				b.WriteByte('.')
 			}
-			b.WriteString(spell(s.key))
+			b.WriteString(spell(s))
 			keys++
 		}
 	}
@@ -3683,25 +3688,54 @@ func (e *pathError) Error() string {
 	case keys > 0:
 		b.WriteString(": ")
 	}
-	b.WriteString(e.err.Error())
+	b.WriteString(cause.Error())
 	return b.String()
 }
 
-func locate(err error, s step) error {
+// trail is the steps an error has left behind, innermost first: one added by
+// each value the expansion leaves on its way out, so a path costs nothing
+// until in closes it
+type trail struct {
+	steps []any
+	err   error
+}
+
+func (t *trail) Unwrap() error { return t.err }
+
+func (t *trail) Error() string {
+	steps := slices.Clone(t.steps)
+	slices.Reverse(steps)
+	return (&Error{Path: steps, Err: t.err}).Error()
+}
+
+func locate(err error, step any) error {
 	if err == nil {
 		return nil
 	}
-	pe, ok := err.(*pathError)
+	t, ok := err.(*trail)
 	if !ok {
-		pe = &pathError{err: err}
+		t = &trail{err: err}
 	}
-	pe.steps = append(pe.steps, s)
-	return pe
+	t.steps = append(t.steps, step)
+	return t
 }
 
-func at(err error, key string) error   { return locate(err, step{key: key}) }
-func atIndex(err error, i int) error   { return locate(err, step{index: i, indexed: true}) }
-func in(err error, macro string) error { return locate(err, step{key: macro, macro: true}) }
+func at(err error, key string) error { return locate(err, key) }
+func atIndex(err error, i int) error { return locate(err, i) }
+
+// in closes the steps err left in the definition of macro, or in the document
+// where none is named
+func in(err error, macro string) error {
+	if err == nil {
+		return nil
+	}
+	e := &Error{Macro: macro, Err: err}
+	if t, ok := err.(*trail); ok {
+		slices.Reverse(t.steps)
+		e.Path, e.Err = t.steps, t.err
+	}
+	return e
+}
 
 // quote spells text a document supplied for an error: quoted, and cut to 32 bytes
 func quote(s string) string {

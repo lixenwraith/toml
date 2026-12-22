@@ -31,6 +31,10 @@ instead.
   by building whole sets at random, macros of every form and a document that
   invokes them, and by changing a seed's parsed tree a value at a time, each
   checked as the targets check.
+- An error's steps gather in a `trail`, innermost first, and `in` closes them
+  into the `*Error` a caller reads. A new exported call that returns an
+  expansion's or a definition's error closes it so: left open it is a `*trail`,
+  which `errors.As` does not find as an `*Error`.
 - A fuzz seed that does not define tests nothing: both targets return at the
   first refusal. A seed with a parameter no template names, or a macro name
   that is no identifier, is such a seed.

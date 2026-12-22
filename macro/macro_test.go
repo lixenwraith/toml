@@ -1,6 +1,7 @@
 package macro
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -174,11 +175,13 @@ body = { a = "${y}" }`, `body.a: undeclared parameter "y"`},
 body = "5 $"`, `a literal $ is written $$`},
 		{"recursion", `
 [macros.A]
-body = { macro = "B" }
+params = { via = "string" }
+body = { macro = "${via}", via = "${via}" }
 [macros.B]
-body = [{ macro = "A" }]
+params = { via = "string" }
+body = { macro = "A", via = "${via}" }
 [x]
-a = { macro = "A" }`, `macro "A" invokes itself through A → B`},
+a = { macro = "A", via = "B" }`, `x.a: macro "A": body: macro "B": body: macro "A": invokes itself through A → B`},
 		{"each outside an array", `
 [macros.M]
 params = { y = "int" }
@@ -377,7 +380,7 @@ func TestCheckResolvesWhatBodiesInvoke(t *testing.T) {
 		{"an argument in each and beside it", leaf + "[macros.M]\nbody = [{ macro = \"Leaf\", n = 1, each = { n = [1] } }]\n", `macro "M": body[0]: macro "Leaf": each: argument "n" is also given directly`},
 		{"each as a value", leaf + "[macros.M]\nbody = { a = { macro = \"Leaf\", each = { n = [1] } } }\n", `macro "M": body.a: each expands only inside an array`},
 		{"a default's invocation", "[macros.M]\nparams = { t = \"any\" }\ndefaults = { t = { macro = \"Nope\" } }\nbody = \"${t}\"\n", `macro "M": defaults.t: unknown macro "Nope"`},
-		{"a macro that reaches itself", "[macros.A]\nbody = { macro = \"B\" }\n[macros.B]\nbody = [{ macro = \"A\" }]\n", `macro "A" invokes itself through A → B`},
+		{"a macro that reaches itself", "[macros.A]\nbody = { macro = \"B\" }\n[macros.B]\nbody = [{ macro = \"A\" }]\n", `macro "A": invokes itself through A → B`},
 		{"a macro that reaches itself only under each", "[macros.A]\nparams = { ns = \"array\" }\nbody = [{ macro = \"A\", each = { ns = \"${ns}\" } }]\n", ""},
 	} {
 		var s Set
@@ -423,6 +426,57 @@ func TestADocumentThatDefinesItsMacrosIsCheckedWhole(t *testing.T) {
 		t.Fatalf("through a set, the fault not reached: %v", err)
 	}
 	equal(t, got, "[x]\na = 1\n")
+}
+
+// An error holds what its text spells: the document's path to the invocation,
+// then each macro entered and the path down its definition, an index as
+// written. One from Define or Check starts at its macro, so a loader can name
+// the file that defines it.
+func TestAnErrorCarriesItsMacroAndItsPath(t *testing.T) {
+	const defs = "[macros.Emit]\nparams = { event = \"string\" }\nbody = { emit = \"$event\" }\n" +
+		"[macros.Tower]\nbody = { on_enter = [{ keep = true }, { macro = \"Emit\" }] }\n"
+	var s Set
+	rest, err := s.Define(parse(t, defs+"[states]\nA = [{ k = 1 }, { macro = \"Tower\" }]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, expanded := s.Expand(rest)
+	_, twice := s.Define(parse(t, "[macros.Emit]\nbody = 1\n"))
+	_, read := NewSet().Define(parse(t, "[macros.M]\nbody = { a = [1, \"${y}\"] }\n"))
+	type frame struct {
+		macro string
+		path  []any
+	}
+	for _, c := range []struct {
+		name string
+		err  error
+		want []frame
+		what string
+	}{
+		{"an expansion", expanded, []frame{{"", []any{"states", "A", 1}}, {"Tower", []any{"body", "on_enter", 1}}, {"Emit", nil}}, `missing argument "event"`},
+		{"a check", s.Check(), []frame{{"Tower", []any{"body", "on_enter", 1}}, {"Emit", nil}}, `missing argument "event"`},
+		{"a definition", read, []frame{{"M", []any{"body", "a", 1}}}, `undeclared parameter "y"`},
+		{"a name defined twice", twice, []frame{{"Emit", nil}}, "defined twice"},
+	} {
+		err := c.err
+		for i, want := range c.want {
+			var e *Error
+			if !errors.As(err, &e) || e.Macro != want.macro || !reflect.DeepEqual(e.Path, want.path) {
+				t.Fatalf("%s: frame %d of %v is %+v, want %+v", c.name, i, c.err, e, want)
+			}
+			err = e.Err
+		}
+		if err == nil || err.Error() != c.what {
+			t.Errorf("%s: what is wrong is %v, want %q", c.name, err, c.what)
+		}
+	}
+	if want := `states.A[1]: macro "Tower": body.on_enter[1]: macro "Emit": missing argument "event"`; expanded.Error() != want {
+		t.Errorf("got %v, want %q", expanded, want)
+	}
+	// One errors.As did not find prints as any nil does
+	if got := fmt.Sprint((*Error)(nil)); got != "<nil>" {
+		t.Errorf("a nil *Error prints %q", got)
+	}
 }
 
 // An origin walks a result's path back to what the document wrote: an index
@@ -1084,10 +1138,10 @@ func TestAMacroIsNotItsOwnBase(t *testing.T) {
 		fmt.Fprintf(&b, "[macros.M%d]\nbase = \"M%d\"\n", i, (i+1)%5000)
 	}
 	for _, c := range []struct{ name, src, want string }{
-		{"itself", "[macros.A]\nbase = \"A\"\n", `macro "A" is its own base through "A"`},
-		{"through another", "[macros.A]\nbase = \"B\"\n[macros.B]\nbase = \"A\"\n", `macro "A" is its own base through "B"`},
-		{"under a macro over it", "[macros.A]\nbase = \"C\"\n[macros.B]\nbase = \"C\"\n[macros.C]\nbase = \"B\"\n", `macro "C" is its own base through "B"`},
-		{"through 5000", b.String(), `macro "M0" is its own base through "M4999"`},
+		{"itself", "[macros.A]\nbase = \"A\"\n", `macro "A": its own base through "A"`},
+		{"through another", "[macros.A]\nbase = \"B\"\n[macros.B]\nbase = \"A\"\n", `macro "A": its own base through "B"`},
+		{"under a macro over it", "[macros.A]\nbase = \"C\"\n[macros.B]\nbase = \"C\"\n[macros.C]\nbase = \"B\"\n", `macro "C": its own base through "B"`},
+		{"through 5000", b.String(), `macro "M0": its own base through "M4999"`},
 	} {
 		if _, err := ExpandDocument(parse(t, c.src)); err == nil || !strings.Contains(err.Error(), c.want) || len(err.Error()) > 1024 {
 			t.Errorf("%s: %.300v", c.name, err)

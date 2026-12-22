@@ -525,6 +525,20 @@ document writes it, and `with` for `body` in a macro over a base. What it quotes
 of a document is cut to 32 bytes and a path to 64 steps, so an error stays small
 whatever the document.
 
+That error is an `*Error`, which holds what its text spells. `Path` is the way
+down the document to the invocation, a string a key and an int an element's
+index as written. `Err` is the fault there: an `*Error` again for the macro
+entered, its `Macro` named and its `Path` the way down the definition, and so
+on to what is wrong. One from `Define` or `Check` starts at its macro, so a
+loader of several files can name the one that defines it:
+
+```go
+var fault *macro.Error
+if errors.As(err, &fault) && fault.Macro != "" {
+    // a definition's own: under macros.<fault.Macro>, at fault.Path
+}
+```
+
 `Fold` is the inverse of `Expand`: given an expanded value, a whole document or
 a part of one, it returns the value with every part that an invocation of one of
 the set's macros expands to replaced by that invocation, a table holding `macro`
