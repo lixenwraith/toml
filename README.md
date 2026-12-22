@@ -237,7 +237,7 @@ reading its text.
 import "github.com/lixenwraith/toml/macro"
 
 doc, err := toml.NewParser(data).Parse()
-doc, err = macro.ExpandDocument(doc) // a document that defines its own macros
+doc, err = macro.ExpandDocument(doc) // a document that defines its own macros, checked whole
 err = toml.Decode(doc, &target)
 
 set := macro.NewSet()        // one set shared by several documents
@@ -473,6 +473,8 @@ not take, one written out of the wrong type, a required one left out, `each`
 where no array holds it, and a macro that always reaches itself are errors
 there, under an `expand` as anywhere, where `Expand` reports them only for a
 document that reaches them. A name spelled from arguments is not judged.
+`ExpandDocument` holds its document's whole set, and checks it so before it
+expands.
 
 `Macros` lists a set's macros for a tool, in the order of their names: each
 `Macro` with its `doc` line and its base, and its parameters in their places,

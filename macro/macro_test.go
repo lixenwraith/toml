@@ -409,6 +409,22 @@ func TestCheckResolvesWhatBodiesInvoke(t *testing.T) {
 	}
 }
 
+// A document that defines its own macros brings the whole set, so it is
+// refused for a macro's fault that none of its invocations reaches. A set
+// expanding the same document reports only what the document reaches.
+func TestADocumentThatDefinesItsMacrosIsCheckedWhole(t *testing.T) {
+	const src = "[macros.Orphan]\nbody = { on_enter = [{ macro = \"Nope\" }] }\n[macros.Used]\nbody = 1\n[x]\na = { macro = \"Used\" }\n"
+	_, err := ExpandDocument(parse(t, src))
+	if want := `macro "Orphan": body.on_enter[0]: unknown macro "Nope"`; err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+	got, _, err := through(t, src)
+	if err != nil {
+		t.Fatalf("through a set, the fault not reached: %v", err)
+	}
+	equal(t, got, "[x]\na = 1\n")
+}
+
 // An origin walks a result's path back to what the document wrote: an index
 // counted over the written elements, one invocation's elements sharing
 // theirs, and a part an invocation wrote marked as such, nothing under it
@@ -935,9 +951,13 @@ transitions = [{ target = "N" }, { target = "N", actions = [{ action = "EmitEven
 		{`{ timeout_ms = "5 $$" }`, `argument "timeout_ms": want int, got string`},
 	} {
 		late := await + "[macros.M]\nbase = \"Await\"\nwith = " + c.with + "\n"
-		expand(t, late)
-		refuse(t, late+"[states]\nA = { macro = \"M\", request = {}, capture = \"c\", next = \"N\", fallback = \"F\" }\n",
-			`states.A: macro "M": with: macro "Await": `+c.want)
+		if _, _, err := through(t, late); err != nil {
+			t.Fatalf("with = %s, read and not invoked: %v", c.with, err)
+		}
+		_, _, err := through(t, late+"[states]\nA = { macro = \"M\", request = {}, capture = \"c\", next = \"N\", fallback = \"F\" }\n")
+		if want := `states.A: macro "M": with: macro "Await": ` + c.want; err == nil || err.Error() != want {
+			t.Fatalf("with = %s: got %v, want %q", c.with, err, want)
+		}
 	}
 }
 
@@ -1146,7 +1166,7 @@ func TestErrorsNameThePathThroughWith(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			src := await + "[macros.M]\nbase = \"Await\"\nwith = { " + c.with + " }\n" +
 				"[states]\nA = { macro = \"M\", request = {}, capture = \"c\", next = \"N\", fallback = \"F\" }\n"
-			_, err := ExpandDocument(parse(t, src))
+			_, _, err := through(t, src)
 			if err == nil || !strings.Contains(err.Error(), c.want) || len(err.Error()) > 1024 {
 				t.Fatalf("got %.300v (%d bytes), want an error containing %q", err, len(fmt.Sprint(err)), c.want)
 			}

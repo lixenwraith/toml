@@ -234,10 +234,15 @@ func (s *Set) Macros() []Macro {
 	return out
 }
 
-// ExpandDocument expands a document that defines its own macros.
+// ExpandDocument expands a document that defines its own macros. Its set is
+// whole, so it is checked as Check checks one: a fault in a macro is the
+// document's whether or not an invocation reaches it.
 func ExpandDocument(doc map[string]any) (map[string]any, error) {
 	var s Set
 	rest, err := s.Define(doc)
+	if err == nil {
+		err = s.Check()
+	}
 	if err != nil {
 		return nil, err
 	}
