@@ -26,6 +26,11 @@ instead.
 - A fit `found` writes wrong fails no test by name: the whole result does not
   expand back, the fold runs again with every fit expanded, and the value
   comes back unfolded, or as `fold exceeds` its steps on a long array.
+- The fuzz targets change a seed's bytes, which seldom leaves a document that
+  still defines. A panic in the fold and two folds that fold again were found
+  by building whole sets at random, macros of every form and a document that
+  invokes them, and by changing a seed's parsed tree a value at a time, each
+  checked as the targets check.
 - A fuzz seed that does not define tests nothing: both targets return at the
   first refusal. A seed with a parameter no template names, or a macro name
   that is no identifier, is such a seed.
