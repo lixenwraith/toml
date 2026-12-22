@@ -374,6 +374,21 @@ costs what it reads and writes: the document, and the values it writes.
 Expansion is a pure function of the documents given, so equal bytes expand to
 equal trees.
 
+`ExpandOrigin` is `ExpandIn` that also returns an `Origin`: where the document
+wrote each part of the result. `Key` and `Element` walk it as a path walks the
+result. `Element` gives the index of the element the document wrote, which the
+elements one invocation spliced in or gave under `each` share, and `Invoked`
+says an invocation wrote the part, so nothing under it is the document's. A nil
+`Origin` is a part written as it stands. A fault found in a decoded result is so
+placed on what its author wrote:
+
+```go
+out, origin, err := set.ExpandOrigin(nil, doc) // nil: a budget of its own
+written, at := origin.Key("states").Key("A").Key("on_enter").Element(4)
+// written is on_enter's element as the document counts it; at.Invoked() says
+// an invocation stands there
+```
+
 `Check` judges a set every `Define` has been given: what its bodies and
 defaults invoke by a name written out. A macro the set lacks, an argument the
 macro does not take, one written out of the wrong type, a required one left
@@ -405,7 +420,8 @@ bound is an error:
   when zero: each value a body writes, a copied argument's or default's among
   them. `ExpandIn` spends a `Budget` in that budget's place: the documents
   expanded under one `Budget` share its `Max`, and its `Spent` is what they
-  wrote. A loader whose files must be bounded together passes them one;
+  wrote. A loader whose files must be bounded together passes them one; a
+  nil `Budget` is one of the call's own;
 - a result nested deeper than 1000 levels, which is what `Decode` and `Marshal`
   take, and a document nested so before it expands;
 - a macro of more than 64 parameters, those a base leaves open among them;

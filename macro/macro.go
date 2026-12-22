@@ -830,18 +830,99 @@ func (n *node) invoked(names []string) []string {
 // with it or with the set. Arrays come back as []any, whatever form the parser
 // gave them.
 func (s *Set) Expand(doc map[string]any) (map[string]any, error) {
-	return s.ExpandIn(&Budget{Max: s.MaxValues}, doc)
+	return s.expand(nil, doc, nil)
 }
 
 // ExpandIn is Expand under b in place of a budget of the call's own: the
 // documents expanded under one Budget are bounded together, and its Spent is
-// what they wrote.
+// what they wrote. A nil b is a budget of the call's own.
 func (s *Set) ExpandIn(b *Budget, doc map[string]any) (map[string]any, error) {
+	return s.expand(b, doc, nil)
+}
+
+// ExpandOrigin is ExpandIn that also returns where doc wrote each part of the
+// result: nil where it wrote all of it as it stands.
+func (s *Set) ExpandOrigin(b *Budget, doc map[string]any) (map[string]any, *Origin, error) {
+	o := &Origin{}
+	out, err := s.expand(b, doc, o)
+	if err != nil || !o.traced() {
+		o = nil
+	}
+	return out, o, err
+}
+
+// Origin is where a document wrote a table or an array of its expansion. A nil
+// Origin is a part the document wrote as it stands.
+type Origin struct {
+	invoked bool
+	keys    map[string]*Origin // a table's values with an invocation in or under them
+	spans   []span             // an array's written elements, where one of them invokes
+}
+
+// span is a written element of an array: the elements it gave the result, and
+// its origin where an invocation stands in it or under it
+type span struct {
+	n  int
+	of *Origin
+}
+
+var byInvocation = &Origin{invoked: true}
+
+// Key is the origin of the value o's table holds under key.
+func (o *Origin) Key(key string) *Origin {
+	if o == nil {
+		return nil
+	}
+	return o.keys[key]
+}
+
+// Element is the origin of element i of o's array, and the index of the element
+// the document wrote it as: one invocation's elements share theirs.
+func (o *Origin) Element(i int) (written int, of *Origin) {
+	if o == nil || o.spans == nil {
+		return i, nil
+	}
+	for j, s := range o.spans {
+		if i < s.n {
+			return j, s.of
+		}
+		i -= s.n
+	}
+	return len(o.spans) + i, nil
+}
+
+// Invoked reports that an invocation wrote o's part of the result, so nothing
+// under it is the document's.
+func (o *Origin) Invoked() bool { return o != nil && o.invoked }
+
+// under is an origin for a value under o's part, nil where none is kept
+func (o *Origin) under() *Origin {
+	if o == nil {
+		return nil
+	}
+	return &Origin{}
+}
+
+func (o *Origin) traced() bool {
+	return o != nil && (o.invoked || o.keys != nil || o.spans != nil)
+}
+
+// settle drops the spans of an array no element of which invokes
+func (o *Origin) settle() {
+	if o != nil && !slices.ContainsFunc(o.spans, func(s span) bool { return s.of != nil }) {
+		o.spans = nil
+	}
+}
+
+func (s *Set) expand(b *Budget, doc map[string]any, o *Origin) (map[string]any, error) {
 	if _, ok := doc[keyMacros]; ok {
 		return nil, errDefinitions
 	}
+	if b == nil {
+		b = &Budget{Max: s.MaxValues}
+	}
 	e := expander{set: s, limit: cmp.Or(b.Max, DefaultMaxValues), spent: b.Spent}
-	out, _, err := e.walk(doc, 0)
+	out, _, err := e.walk(doc, 0, o)
 	if b.Spent = e.spent; err != nil {
 		if _, ok := err.(*pathError); !ok {
 			err = &pathError{err: err}
@@ -901,11 +982,15 @@ func (e *expander) sorted(t map[string]any) int {
 }
 
 // walk copies v, a value of a document, for depth d of the result, with every
-// invocation in it expanded; h is the copy's nesting
-func (e *expander) walk(v any, d int) (out any, h int, err error) {
+// invocation in it expanded; h is the copy's nesting. o, where it is asked
+// for, takes where v wrote what.
+func (e *expander) walk(v any, d int, o *Origin) (out any, h int, err error) {
 	switch v := v.(type) {
 	case map[string]any:
 		if _, ok := v[keyInvoke]; ok {
+			if o != nil {
+				o.invoked = true
+			}
 			return e.invokeRaw(v, d, false, nil)
 		}
 		if d >= maxNesting {
@@ -915,11 +1000,17 @@ func (e *expander) walk(v any, d int) (out any, h int, err error) {
 		base := e.sorted(v)
 		for i := base; i < base+len(v); i++ {
 			k := e.keys[i]
-			x, xh, err := e.walk(v[k], d+1)
+			under := o.under()
+			x, xh, err := e.walk(v[k], d+1, under)
 			if err != nil {
 				return nil, 0, at(err, k)
 			}
-			out[k], h = x, max(h, xh)
+			if out[k], h = x, max(h, xh); under.traced() {
+				if o.keys == nil {
+					o.keys = map[string]*Origin{}
+				}
+				o.keys[k] = under
+			}
 		}
 		e.keys = e.keys[:base]
 		return out, h + 1, nil
@@ -929,10 +1020,11 @@ func (e *expander) walk(v any, d int) (out any, h int, err error) {
 		}
 		out := make([]any, 0, len(v))
 		for i, el := range v {
-			if out, h, err = e.element(el, i, d, out, h); err != nil {
+			if out, h, err = e.element(el, i, d, out, h, o); err != nil {
 				return nil, 0, err
 			}
 		}
+		o.settle()
 		return out, h + 1, nil
 	case []map[string]any:
 		if d >= maxNesting {
@@ -940,25 +1032,38 @@ func (e *expander) walk(v any, d int) (out any, h int, err error) {
 		}
 		out := make([]any, 0, len(v))
 		for i, el := range v {
-			if out, h, err = e.element(el, i, d, out, h); err != nil {
+			if out, h, err = e.element(el, i, d, out, h, o); err != nil {
 				return nil, 0, err
 			}
 		}
+		o.settle()
 		return out, h + 1, nil
 	}
 	return v, 0, nil
 }
 
 // element appends an array's element i to out, expanded: an invocation's
-// results, an array among them spliced in, or the element itself
-func (e *expander) element(el any, i, d int, out []any, h int) ([]any, int, error) {
+// results, an array among them spliced in, or the element itself. o takes the
+// span of the result it gave.
+func (e *expander) element(el any, i, d int, out []any, h int, o *Origin) ([]any, int, error) {
 	if t, ok := el.(map[string]any); ok {
 		if _, ok := t[keyInvoke]; ok {
+			before := len(out)
 			_, xh, err := e.invokeRaw(t, d+1, false, &out)
+			if o != nil {
+				o.spans = append(o.spans, span{len(out) - before, byInvocation})
+			}
 			return out, max(h, xh), atIndex(err, i)
 		}
 	}
-	x, xh, err := e.walk(el, d+1)
+	under := o.under()
+	x, xh, err := e.walk(el, d+1, under)
+	if o != nil {
+		if !under.traced() {
+			under = nil
+		}
+		o.spans = append(o.spans, span{1, under})
+	}
 	return append(out, x), max(h, xh), atIndex(err, i)
 }
 
@@ -1017,7 +1122,7 @@ func (e *expander) invokeRaw(inv map[string]any, d int, expanded bool, dst *[]an
 		v, h := inv[k], 0
 		if expanded {
 			_, h = measure(v)
-		} else if v, h, err = e.walk(v, d); err != nil {
+		} else if v, h, err = e.walk(v, d, nil); err != nil {
 			return nil, 0, at(err, k)
 		}
 		if err := e.put(&c, slot, v, h); err != nil {
@@ -1029,7 +1134,7 @@ func (e *expander) invokeRaw(inv map[string]any, d int, expanded bool, dst *[]an
 		h := 0
 		if expanded {
 			_, h = measure(lists)
-		} else if lists, h, err = e.walk(lists, d); err != nil {
+		} else if lists, h, err = e.walk(lists, d, nil); err != nil {
 			return nil, 0, at(err, keyEach)
 		}
 		if err := e.lists(&c, lists, h); err != nil {
@@ -1918,8 +2023,8 @@ func (f *folder) holds(v, x any, kids []any, d int) bool {
 	var out any
 	var err error
 	if kids == nil {
-		out, _, err = e.walk(v, d)
-	} else if out, _, err = e.element(v, 0, d, nil, 0); err == nil && len(out.([]any)) != len(kids) {
+		out, _, err = e.walk(v, d, nil)
+	} else if out, _, err = e.element(v, 0, d, nil, 0, nil); err == nil && len(out.([]any)) != len(kids) {
 		err = errEach
 	}
 	if f.steps += e.spent; err != nil || !f.step() {

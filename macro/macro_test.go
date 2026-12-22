@@ -330,6 +330,60 @@ func TestCheckResolvesWhatBodiesInvoke(t *testing.T) {
 	}
 }
 
+// An origin walks a result's path back to what the document wrote: an index
+// counted over the written elements, one invocation's elements sharing
+// theirs, and a part an invocation wrote marked as such, nothing under it
+// being the document's. A part written as it stands has none.
+func TestOriginMapsAResultToItsDocument(t *testing.T) {
+	var s Set
+	doc, err := s.Define(parse(t, `
+[macros.Two]
+body = [{ a = 1 }, { a = 2 }]
+
+[macros.One]
+params = { n = "int" }
+body = { n = "${n}" }
+
+[states.A]
+kept = [1, { k = 2 }]
+on_enter = [{ plain = true }, { macro = "Two" }, { macro = "One", each = { n = [1, 2, 3] } }, { deep = { macro = "One", n = 9 } }]
+
+[states.B]
+macro = "One"
+n = 4
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := s.Expand(doc)
+	got, o, err := s.ExpandOrigin(nil, doc)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("an expansion with its origin is %v (%v), not %v", got, err, want)
+	}
+	a := o.Key("states").Key("A")
+	list := a.Key("on_enter")
+	for i, c := range []struct {
+		written int
+		invoked bool
+	}{{0, false}, {1, true}, {1, true}, {2, true}, {2, true}, {2, true}, {3, false}} {
+		if j, of := list.Element(i); j != c.written || of.Invoked() != c.invoked {
+			t.Errorf("on_enter[%d] was written as element %d, invoked %v; want %d, %v", i, j, of.Invoked(), c.written, c.invoked)
+		}
+	}
+	if _, of := list.Element(6); of.Invoked() || !of.Key("deep").Invoked() {
+		t.Error("an invocation under a written element is not found under it")
+	}
+	if j, of := a.Key("kept").Element(1); a.Key("kept") != nil || j != 1 || of != nil {
+		t.Error("an array written as it stands has an origin")
+	}
+	if !o.Key("states").Key("B").Invoked() || o.Key("states").Invoked() {
+		t.Error("a table that is an invocation is not marked, or its parent is")
+	}
+	if _, plain, err := s.ExpandOrigin(nil, parse(t, "a = [1, { b = 2 }]\n")); err != nil || plain != nil {
+		t.Errorf("a document with no invocation has an origin: %v", err)
+	}
+}
+
 // Define reads its document and leaves it as it was. What it returns is the
 // document without [macros], and the set keeps a copy of those: writing over
 // the document afterwards reaches no expansion.
@@ -1144,7 +1198,8 @@ func FuzzExpandDocument(f *testing.F) {
 		}
 		again, _ := toml.NewParser([]byte(src)).Parse()
 		var s Set
-		if _, err := s.Define(doc); err == nil {
+		rest, defined := s.Define(doc)
+		if defined == nil {
 			s.Check() // a peer's definitions are judged and listed, never trusted
 			s.Macros()
 		}
@@ -1158,6 +1213,9 @@ func FuzzExpandDocument(f *testing.F) {
 		}
 		if !reflect.DeepEqual(out, twice) {
 			t.Fatal("two expansions of one document differ")
+		}
+		if traced, _, err := s.ExpandOrigin(nil, rest); err != nil || !reflect.DeepEqual(traced, out) {
+			t.Fatalf("the expansion with its origin differs: %v", err)
 		}
 		held := map[uintptr]bool{}
 		hold(t, held, out)
