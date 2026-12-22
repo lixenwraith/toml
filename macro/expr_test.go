@@ -406,3 +406,57 @@ run = [{ macro = "Run", vel = 0.5 }]
 run = [{ macro = "Run", vel = 0.5 }]
 `)
 }
+
+// An index parameter is an integer whose default is its invocation's place in
+// its each, counted from zero, and zero where it stands alone. It may be given
+// as any argument is, and a macro over a base passes its own place on.
+func TestAnIndexIsAnInvocationsPlaceInItsEach(t *testing.T) {
+	const row = `
+[macros.Row]
+params = { name = "string", i = "index", gap = "int" }
+defaults = { gap = 10 }
+body = { name = "$name", i = "$i", at = "${(i + 1) * gap}" }
+[macros.Tall]
+base = "Row"
+with = { gap = 50 }
+[macros.Grid]
+params = { names = "array" }
+body = { kind = "grid", rows = [{ macro = "Row", each = { name = "$names" } }] }
+`
+	equal(t, expand(t, row+`
+[out]
+rows = [{ macro = "Row", each = { name = ["a", "b", "c"] } }]
+alone = { macro = "Row", name = "z" }
+given = [{ macro = "Row", name = "y", i = 7 }, { macro = "Row", each = { name = ["p", "q"], i = [5, 6] } }]
+tall = [{ macro = "Tall", each = { name = ["s", "t"] } }]
+`), `
+[out]
+rows = [{ name = "a", i = 0, at = 10 }, { name = "b", i = 1, at = 20 }, { name = "c", i = 2, at = 30 }]
+alone = { name = "z", i = 0, at = 10 }
+given = [{ name = "y", i = 7, at = 80 }, { name = "p", i = 5, at = 60 }, { name = "q", i = 6, at = 70 }]
+tall = [{ name = "s", i = 0, at = 50 }, { name = "t", i = 1, at = 100 }]
+`)
+	refuse(t, strings.Replace(row, "defaults = { gap = 10 }", "defaults = { gap = 10, i = 3 }", 1), `default for "i": an index parameter's is its place`)
+	var s Set
+	if _, err := s.Define(parse(t, row)); err != nil {
+		t.Fatal(err)
+	}
+	if p := s.Macros()[1].Params[1]; p.Name != "i" || p.Kind != "index" || p.Required || p.Default != nil {
+		t.Fatalf("Row's index is listed as %+v", p)
+	}
+	// A fold binds an index by its place in a body's own each, and writes one
+	// only where it is not the place
+	folds(t, row+`
+[doc]
+grid = { kind = "grid", rows = [{ name = "a", i = 0, at = 10 }, { name = "b", i = 1, at = 20 }] }
+first = { name = "z", i = 0, at = 10 }
+third = { name = "y", i = 2, at = 30 }
+skewed = { kind = "grid", rows = [{ name = "a", i = 0, at = 10 }, { name = "b", i = 5, at = 60 }] }
+`, `
+[doc]
+grid = { macro = "Grid", names = ["a", "b"] }
+first = { macro = "Row", name = "z" }
+third = { macro = "Row", name = "y", i = 2 }
+skewed = { kind = "grid", rows = [{ macro = "Row", name = "a" }, { macro = "Row", name = "b", i = 5 }] }
+`)
+}

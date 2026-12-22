@@ -63,6 +63,10 @@ const (
 
 var kindNames = [...]string{"any", "array", "bool", "float", "int", "string", "table"}
 
+// typeIndex is the type of an int parameter whose default is its invocation's
+// place in its each, from zero, and zero where there is none
+const typeIndex = "index"
+
 func kindOf(v any) kind {
 	switch v.(type) {
 	case int64, int, int8, int16, int32, uint, uint8, uint16, uint32, uint64:
@@ -109,6 +113,7 @@ type macro struct {
 	params   []param
 	places   []int  // the slots as a form lists them, nil for the order of names
 	required uint64 // slots with no default
+	index    uint64 // slots whose default is the invocation's place in its each
 	open     uint64 // slots its base left open
 	body     node   // over a base, the invocation of it that a body would write
 	part     string // body, or with over a base: the body's name in an error's path
@@ -193,7 +198,7 @@ type Macro struct {
 type Param struct {
 	Name     string
 	Doc      string
-	Kind     string // int, float, bool, string, table, array or any
+	Kind     string // int, float, bool, string, table, array, any or index
 	Default  any
 	Required bool
 	Open     bool // a parameter of the base that with left open
@@ -212,6 +217,9 @@ func (s *Set) Macros() []Macro {
 			}
 			in := &m.params[slot]
 			p := Param{Name: m.names[slot], Doc: in.doc, Kind: kindNames[in.kind], Required: m.required>>slot&1 != 0, Open: m.open>>slot&1 != 0}
+			if m.index>>slot&1 != 0 {
+				p.Kind = typeIndex
+			}
 			if !p.Required {
 				p.Default, _ = clone(in.value)
 			}
@@ -361,15 +369,18 @@ func (m *macro) build(def map[string]any, base *macro) error {
 	for slot, key := range m.names {
 		typ, _ := params[key].(string)
 		k := slices.Index(kindNames[:], typ)
+		if typ == typeIndex {
+			k, m.index = int(kindInt), m.index|1<<slot
+		}
 		switch {
 		case !validName(key) || key == keyInvoke || key == keyEach:
 			return fmt.Errorf("parameter %s: not a usable name", quote(key))
 		case k < 0:
-			return fmt.Errorf("parameter %s: type must be one of %s", quote(key), strings.Join(kindNames[:], ", "))
+			return fmt.Errorf("parameter %s: type must be one of %s, %s", quote(key), strings.Join(kindNames[:], ", "), typeIndex)
 		}
 		m.params[slot].kind = kind(k)
 	}
-	m.required = 1<<len(m.params) - 1
+	m.required = (1<<len(m.params) - 1) &^ m.index
 	with, ok := def["with"].(map[string]any)
 	if def["with"] != nil && !ok {
 		return errors.New("with must be a table of arguments")
@@ -394,7 +405,10 @@ func (m *macro) build(def map[string]any, base *macro) error {
 			return fmt.Errorf("default for undeclared parameter %s", quote(key))
 		}
 		p := &m.params[slot]
-		if !p.kind.holds(defaults[key]) {
+		switch {
+		case m.index>>slot&1 != 0:
+			return fmt.Errorf("default for %s: an index parameter's is its place", quote(key))
+		case !p.kind.holds(defaults[key]):
 			return fmt.Errorf("default for %s: want %s, got %s", quote(key), kindNames[p.kind], kindName(defaults[key]))
 		}
 		n, _, err := c.compile(defaults[key], 0)
@@ -518,16 +532,19 @@ func (m *macro) adopt(base *macro, with map[string]any) error {
 		return fmt.Errorf("more than %d parameters", maxParams)
 	}
 	slices.Sort(names)
-	params, required, left := make([]param, len(names)), uint64(0), uint64(0)
+	params, required, index, left := make([]param, len(names)), uint64(0), uint64(0), uint64(0)
 	for slot, key := range names {
+		from, at := base, 0
 		if own, declared := m.slot(key); declared {
-			params[slot], required = m.params[own], required|1<<slot
+			from, at = m, own
 		} else {
-			open, _ := base.slot(key)
-			params[slot], required, left = base.params[open], required|(base.required>>open&1)<<slot, left|1<<slot
+			at, _ = base.slot(key)
+			left |= 1 << slot
 		}
+		params[slot] = from.params[at]
+		required, index = required|(from.required>>at&1)<<slot, index|(from.index>>at&1)<<slot
 	}
-	m.names, m.params, m.required, m.open = names, params, required, left
+	m.names, m.params, m.required, m.index, m.open = names, params, required, index, left
 	return nil
 }
 
@@ -1414,9 +1431,13 @@ func (e *expander) run(c *call, d int, dst *[]any) (v any, h int, err error) {
 		name := m.names[bits.TrailingZeros64(missing)]
 		return nil, 0, in(fmt.Errorf("missing argument %s", quote(name)), m.name)
 	}
-	c.given |= c.each
+	auto := m.index &^ (c.given | c.each)
+	c.given |= c.each | auto
 	e.stack = append(e.stack, m.name)
 	for i := range c.count {
+		for a := auto; a != 0; a &= a - 1 {
+			e.args[c.base+bits.TrailingZeros64(a)] = arg{int64(i), 0}
+		}
 		next := c.base + len(m.params)
 		for each := c.each; each != 0; each &= each - 1 {
 			l := e.args[next]
@@ -1902,6 +1923,13 @@ func (f *folder) settled(fr frame, i int) (any, error) {
 	switch required := fr.m.required>>i&1 != 0; {
 	case fr.base != 0:
 		return nil, errUnsettled
+	case fr.m.index>>i&1 != 0:
+		// The body in hand is written alone, so its place is the first
+		if f.reading == commit {
+			f.slots[at] = slot{state: plain, val: int64(0)}
+			f.trail = append(f.trail, at)
+		}
+		return int64(0), nil
 	case required && f.reading == final:
 		return zero(p.kind), nil
 	case required:
@@ -2220,8 +2248,8 @@ func (f *folder) found(fr frame, most, to int, flat bool) {
 	for i := range m.params {
 		s, v := f.slots[fr.base+i], any(left)
 		switch required := m.required>>i&1 != 0; {
-		case s.state == given:
-			// held to its default by what computed from it
+		case s.state == given, m.index>>i&1 != 0 && (s.state == free || sameScalar(int64(0), s.val)):
+			// held to its default by what computed from it, or at its place
 		case s.state != free && (required || !f.match(&m.params[i].def, frame{}, s.val, s.state == bound)):
 			v = s.val
 		case s.state == free && required:
@@ -2404,13 +2432,18 @@ func (f *folder) invoke(n *node, fr frame) (frame, bool) {
 }
 
 // defaults gives every parameter still free its default, but those an each
-// binds; one with no default is an argument missing
+// binds: one with no default is an argument missing, and an index's is the
+// first place, which an each moves on as it goes
 func (f *folder) defaults(in frame, each uint64) bool {
 	for i := range in.m.params {
-		if s := &f.slots[in.base+i]; s.state == free && each>>i&1 == 0 {
-			if in.m.required>>i&1 != 0 {
-				return false
-			}
+		s := &f.slots[in.base+i]
+		switch {
+		case s.state != free || each>>i&1 != 0:
+		case in.m.required>>i&1 != 0:
+			return false
+		case in.m.index>>i&1 != 0:
+			*s = slot{state: plain, val: int64(0)}
+		default:
 			*s = slot{state: given, node: &in.m.params[i].def}
 		}
 	}
@@ -2916,6 +2949,13 @@ func (f *folder) each(n *node, fr frame, kids []any, pos, end int) (int, bool) {
 		}
 		f.ints = append(f.ints, in.base+j, outer)
 	}
+	// An index the invocation leaves out is each expansion's place
+	places := uint64(0)
+	for i := in.m.index &^ each; i != 0; i &= i - 1 {
+		if f.slots[in.base+bits.TrailingZeros64(i)].state == free {
+			places |= i & -i
+		}
+	}
 	if !f.defaults(in, each) {
 		return pos, false
 	}
@@ -2931,6 +2971,9 @@ func (f *folder) each(n *node, fr frame, kids []any, pos, end int) (int, bool) {
 		mark, blanks, waits, top := len(f.trail), f.blanks, len(f.later), len(f.slots)
 		for i := range lists.fields {
 			f.slots[f.ints[at+2*i]], _ = f.column(lists, lf, cols, i, done)
+		}
+		for i := places; i != 0; i &= i - 1 {
+			f.slots[in.base+bits.TrailingZeros64(i)].val = int64(done)
 		}
 		next, ok := f.splice(&in.m.body, in, kids, pos, end)
 		// What waited in this expansion is judged before the next binds its slots over

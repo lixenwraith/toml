@@ -260,6 +260,8 @@ first no digit:
 
 - `params`: parameter name to type: `int`, `float` (an integer is accepted),
   `bool`, `string`, `table`, `array` or `any`; `macro` and `each` are reserved.
+  `index` is an `int` whose default is its invocation's place in its `each`,
+  counted from zero, and zero where the invocation stands alone.
 - `defaults`: values for optional parameters; every other parameter is required.
 - `doc`: one line for authors, which `Macros` returns.
 - `docs`: a line for a parameter, name to text, and `order`: the parameters'
@@ -520,7 +522,8 @@ folded, err := set.Fold(value) // expands to value again
   and with no default, or a table read only through its fields, not at all. A
   column an `each` computes is computed once, after the fields beside its
   array have been read, and a key an expression spells from the other fields
-  of its table.
+  of its table. An `index` is its place in a body's own `each`, and is written
+  as an argument only where it is not the place.
 - **The same value.** A fold's expansion is its value again under one rule,
   made for what `Marshal` writes of a Go struct, where a field at its zero
   value is absent and a float field writes `1.0` where a body wrote `1`:
