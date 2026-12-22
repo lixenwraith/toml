@@ -103,9 +103,11 @@ type param struct {
 // parameter's index is its slot in an invocation's arguments.
 type macro struct {
 	name     string
+	doc      string
 	names    []string // the parameters' names
 	params   []param
 	required uint64 // slots with no default
+	open     uint64 // slots its base left open
 	body     node   // over a base, the invocation of it that a body would write
 	part     string // body, or with over a base: the body's name in an error's path
 	base     string // the base's name
@@ -169,6 +171,43 @@ type Budget struct {
 }
 
 func NewSet() *Set { return &Set{} }
+
+// Macro is one of a set's macros as a tool reads it: its doc line, the macro it
+// is written over, and its parameters in the order of their names.
+type Macro struct {
+	Name   string
+	Doc    string
+	Base   string
+	Params []Param
+}
+
+// Param is a parameter of a Macro. Default is the default as written, the
+// caller's own copy, and nil where the parameter is Required.
+type Param struct {
+	Name     string
+	Kind     string // int, float, bool, string, table, array or any
+	Default  any
+	Required bool
+	Open     bool // a parameter of the base that with left open
+}
+
+// Macros lists the set's macros in the order of their names.
+func (s *Set) Macros() []Macro {
+	out := make([]Macro, 0, len(s.macros))
+	for _, name := range sortedKeys(s.macros) {
+		m := s.macros[name]
+		list := Macro{Name: name, Doc: m.doc, Base: m.base, Params: make([]Param, len(m.params))}
+		for slot, key := range m.names {
+			p := Param{Name: key, Kind: kindNames[m.params[slot].kind], Required: m.required>>slot&1 != 0, Open: m.open>>slot&1 != 0}
+			if !p.Required {
+				p.Default, _ = clone(m.params[slot].value)
+			}
+			list.Params[slot] = p
+		}
+		out = append(out, list)
+	}
+	return out
+}
 
 // ExpandDocument expands a document that defines its own macros.
 func ExpandDocument(doc map[string]any) (map[string]any, error) {
@@ -270,13 +309,14 @@ func define(name string, raw any) (*macro, error) {
 			return nil, fmt.Errorf("unknown key %s", quote(key))
 		}
 	}
-	if _, ok := def["doc"].(string); def["doc"] != nil && !ok {
+	doc, ok := def["doc"].(string)
+	if def["doc"] != nil && !ok {
 		return nil, errors.New("doc must be a string")
 	}
 	_, body := def["body"]
 	base, over := def["base"]
 	_, with := def["with"]
-	m := &macro{name: name, part: "body"}
+	m := &macro{name: name, doc: doc, part: "body"}
 	switch {
 	case body && over:
 		return nil, errors.New("body and base are both given")
@@ -416,16 +456,16 @@ func (m *macro) adopt(base *macro, with map[string]any) error {
 		return fmt.Errorf("more than %d parameters", maxParams)
 	}
 	slices.Sort(names)
-	params, required := make([]param, len(names)), uint64(0)
+	params, required, left := make([]param, len(names)), uint64(0), uint64(0)
 	for slot, key := range names {
 		if own, declared := m.slot(key); declared {
 			params[slot], required = m.params[own], required|1<<slot
 		} else {
 			open, _ := base.slot(key)
-			params[slot], required = base.params[open], required|(base.required>>open&1)<<slot
+			params[slot], required, left = base.params[open], required|(base.required>>open&1)<<slot, left|1<<slot
 		}
 	}
-	m.names, m.params, m.required = names, params, required
+	m.names, m.params, m.required, m.open = names, params, required, left
 	return nil
 }
 

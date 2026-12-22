@@ -246,6 +246,10 @@ doc, err = set.Expand(doc)   // doc defines none; its invocations use the set
 
 var b macro.Budget           // one bound for a group of documents
 doc, err = set.ExpandIn(&b, doc)
+
+for _, m := range set.Macros() { // each macro's doc line, base and parameters
+    fmt.Println(m.Name, m.Doc)
+}
 ```
 
 A macro is data in the document, expanded on the parsed tree between `Parse`
@@ -256,7 +260,7 @@ first no digit:
 - `params`: parameter name to type: `int`, `float` (an integer is accepted),
   `bool`, `string`, `table`, `array` or `any`; `macro` and `each` are reserved.
 - `defaults`: values for optional parameters; every other parameter is required.
-- `doc`: one line for authors.
+- `doc`: one line for authors, which `Macros` returns.
 - `body`: any value: a table, an array, a string or a number.
 - `base` and `with`, in place of `body`: the macro is written over another
   (below).
@@ -363,10 +367,16 @@ with = { pos = ["${beat}"], deg = ["${deg}"] }
 Definitions are checked when read: a name that is no identifier, an unknown
 key, an unknown type, a default of the wrong type, a `${name}` naming no
 parameter, a parameter the definition declares and no `${name}` of it names,
-and a `base` or `with` breaking a rule above are errors before any use. A body is read once, into the template
-every invocation instantiates, so an expansion costs what it reads and writes:
-the document, and the values it writes. Expansion is a pure function of the
-documents given, so equal bytes expand to equal trees.
+and a `base` or `with` breaking a rule above are errors before any use. A body
+is read once, into the template every invocation instantiates, so an expansion
+costs what it reads and writes: the document, and the values it writes.
+Expansion is a pure function of the documents given, so equal bytes expand to
+equal trees.
+
+`Macros` lists a set's macros for a tool, in the order of their names: each
+`Macro` with its `doc` line and its base, each `Param` with its type, its
+default as written or that it is required, and whether its base left it open.
+What it returns is the caller's own.
 
 `Expand` does not modify its document, and its result shares no table or array
 with the document or the set: writing over a result reaches neither. Arrays

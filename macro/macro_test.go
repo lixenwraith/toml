@@ -252,6 +252,50 @@ func TestDefinitionsBelongToTheSet(t *testing.T) {
 	}
 }
 
+// Macros is a set as a tool reads it: each macro's doc line and base, and each
+// parameter's kind, its default or that it is required, and whether the base
+// left it open. What it hands out is the caller's own.
+func TestMacrosListsWhatASetHolds(t *testing.T) {
+	var s Set
+	if _, err := s.Define(parse(t, `
+[macros.Line]
+doc = "A line on instr"
+params = { instr = "string", pos = "array", vel = "any", follow = "bool" }
+defaults = { vel = 0.5, follow = true }
+body = { instr = "${instr}", follow_chord = "${follow}", pos = "${pos}", vel = "${vel}" }
+
+[macros.Lead]
+doc = "A lead line"
+base = "Line"
+params = { at = "table" }
+defaults = { instr = "lead", at = { beat = [1] } }
+with = { follow = false, pos = ["${at}"] }
+`)); err != nil {
+		t.Fatal(err)
+	}
+	got := s.Macros()
+	want := []Macro{
+		{Name: "Lead", Doc: "A lead line", Base: "Line", Params: []Param{
+			{Name: "at", Kind: "table", Default: map[string]any{"beat": []any{int64(1)}}},
+			{Name: "instr", Kind: "string", Default: "lead", Open: true},
+			{Name: "vel", Kind: "any", Default: 0.5, Open: true},
+		}},
+		{Name: "Line", Doc: "A line on instr", Params: []Param{
+			{Name: "follow", Kind: "bool", Default: true},
+			{Name: "instr", Kind: "string", Required: true},
+			{Name: "pos", Kind: "array", Required: true},
+			{Name: "vel", Kind: "any", Default: 0.5},
+		}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v\nwant %+v", got, want)
+	}
+	scribble(got[0].Params[0].Default)
+	if again := s.Macros(); !reflect.DeepEqual(again, want) {
+		t.Fatalf("writing over a default reached the set: %+v", again)
+	}
+}
+
 // Define reads its document and leaves it as it was. What it returns is the
 // document without [macros], and the set keeps a copy of those: writing over
 // the document afterwards reaches no expansion.
