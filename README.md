@@ -356,6 +356,33 @@ instr = "lead"
 event = [{ macro = "Note", each = { pos = [0, 4, 8], deg = [0, 2, 4], vel = 0.8 } }]
 ```
 
+A table may also hold `expand`: an invocation, or an array of them, where
+`each` may stand as in any array. Each must expand to a table, and the table
+holding `expand` takes that table's keys beside its own, so one invocation
+writes several keys of a table:
+
+```toml
+[macros.Leg]
+params = { name = "string", i = "index", to = "string" }
+body = { "$name$i" = { parent = "Root", target = "$to" } }
+
+[states]
+Idle = { parent = "Root" }
+
+[[states.expand]]
+macro = "Leg"
+name = "Hook"
+each = { to = ["Aim", "Fire"] }
+```
+
+`states` then holds `Idle`, `Hook0` and `Hook1`. Where two of them hold a table
+under one key, the table's own or an expansion's, the two merge key by key, at
+any depth, so a block at a document's root brings its states and its region to
+tables the document writes too; any other two values under one key are an error
+that names the key. A body's tables take `expand` as a document's do. The key is
+reserved as `macro` and `each` are: no parameter has the name, an invocation and
+an `each` do not hold it, and arguments do not spell it.
+
 A default is checked as written, so one that invokes is a `table` or `any`
 parameter's. It expands when its parameter is used and is one value there, as
 the same invocation given as an argument is, checked again against the
@@ -427,8 +454,10 @@ equal trees.
 wrote each part of the result. `Key` and `Element` walk it as a path walks the
 result. `Element` gives the index of the element the document wrote, which the
 elements one invocation spliced in or gave under `each` share, and `Invoked`
-says an invocation wrote the part, so nothing under it is the document's. A nil
-`Origin` is a part written as it stands. A fault found in a decoded result is so
+says an invocation wrote the part, so nothing under it is the document's. For a
+key an `expand` wrote, `Expand` says which invocation: its place in the key's
+array, -1 where it stands there alone, and how many tables above the key's own
+the one holding `expand` is. A nil `Origin` is a part written as it stands. A fault found in a decoded result is so
 placed on what its author wrote:
 
 ```go
@@ -442,7 +471,7 @@ written, at := origin.Key("states").Key("A").Key("on_enter").Element(4)
 defaults invoke by a name written out. A macro the set lacks, an argument the
 macro does not take, one written out of the wrong type, a required one left
 out, `each` where no array holds it, and a macro that always reaches itself are
-errors there, where `Expand` reports them only for a document that reaches
+errors there, under an `expand` as anywhere, where `Expand` reports them only for a document that reaches
 them. A name spelled from arguments is not judged.
 
 `Macros` lists a set's macros for a tool, in the order of their names: each
@@ -545,7 +574,8 @@ folded, err := set.Fold(value) // expands to value again
 - **A fixed point.** Folding a fold's expansion gives the fold again.
 - **Left alone.** A body that invokes by a name spelled from arguments
   (`"${theme}Fg"`); a value computed from a parameter nothing else in the body
-  gives; text around more than one reference still unknown, whose split nothing
+  gives; a table that takes keys from an `expand`, which a fold neither reads
+  back nor writes; text around more than one reference still unknown, whose split nothing
   settles; an `each` written as one reference; a table holding nothing but zero
   values; and macros the set does not hold. A run of single
   elements is not gathered into one invocation with `each`: only a body's own

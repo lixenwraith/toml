@@ -460,3 +460,108 @@ third = { macro = "Row", name = "y", i = 2 }
 skewed = { kind = "grid", rows = [{ macro = "Row", name = "a" }, { macro = "Row", name = "b", i = 5 }] }
 `)
 }
+
+// A table's expand is an invocation, or an array of them where each may
+// stand, and the table takes the keys of what each expands to beside its own:
+// a table meeting a table merges key by key, at any depth, in a document and
+// in a body alike.
+func TestExpandGivesATableTheKeysOfItsInvocations(t *testing.T) {
+	const blocks = `
+[macros.Leg]
+params = { name = "string", i = "index", next = "string" }
+body = { "$name$i" = { parent = "Root", to = "$next" } }
+[macros.Route]
+params = { name = "string", legs = "array" }
+[macros.Route.body]
+"${name}Start" = { parent = "Root" }
+expand = [{ macro = "Leg", name = "$name", each = { next = "$legs" } }]
+[macros.Encounter]
+params = { id = "string" }
+[macros.Encounter.body]
+states = { "${id}Boot" = { parent = "Root" } }
+regions = { "$id" = { initial = "${id}Boot" } }
+[macros.Pair]
+body = [1, 2]
+`
+	const doc = `
+[states]
+Hand = { parent = "Root" }
+[[states.expand]]
+macro = "Route"
+name = "Hook"
+legs = ["a", "b"]
+[[expand]]
+macro = "Encounter"
+id = "q1"
+[one]
+kept = 1
+expand = { macro = "Leg", name = "Solo", next = "z" }
+`
+	var s Set
+	rest, err := s.Define(parse(t, blocks+doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, o, err := s.ExpandOrigin(nil, rest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got, `
+[states]
+Hand = { parent = "Root" }
+HookStart = { parent = "Root" }
+Hook0 = { parent = "Root", to = "a" }
+Hook1 = { parent = "Root", to = "b" }
+q1Boot = { parent = "Root" }
+[regions]
+q1 = { initial = "q1Boot" }
+[one]
+kept = 1
+Solo0 = { parent = "Root", to = "z" }
+`)
+	// An origin says which invocation of which expand wrote a key, and how many
+	// tables above the key's own the expand stands
+	for _, c := range []struct {
+		at             *Origin
+		element, above int
+		spread         bool
+	}{
+		{o.Key("states").Key("Hook1"), 0, 0, true},
+		{o.Key("states").Key("q1Boot"), 0, 1, true},
+		{o.Key("regions"), 0, 0, true},
+		{o.Key("one").Key("Solo0"), -1, 0, true},
+		{o.Key("states").Key("Hand"), 0, 0, false},
+		{o.Key("states"), 0, 0, false},
+	} {
+		if element, above, spread := c.at.Expand(); element != c.element || above != c.above || spread != c.spread || spread != c.at.Invoked() {
+			t.Errorf("an origin reads element %d, %d above, %v; want %d, %d, %v", element, above, spread, c.element, c.above, c.spread)
+		}
+	}
+	// A fold reads no expand back and writes none: the keys stay as they are
+	if folded, err := s.Fold(got); err != nil || !reflect.DeepEqual(folded, any(got)) {
+		t.Fatalf("the fold is %v (%v)", folded, err)
+	}
+	for _, c := range []struct{ name, src, want string }{
+		{"a key written twice", blocks + "[states]\nHook0 = 1\nexpand = [{ macro = \"Route\", name = \"Hook\", legs = [\"a\"] }]\n", `states.expand[0]: key "Hook0" is written twice`},
+		{"a key written twice under a table", blocks + "[regions]\nq1 = { initial = \"x\" }\n[[expand]]\nmacro = \"Encounter\"\nid = \"q1\"\n", `expand[0].regions.q1: key "initial" is written twice`},
+		{"an expansion that is no table", blocks + "[x]\nexpand = { macro = \"Pair\" }\n", `x.expand: want a table to take keys from, got array`},
+		{"a value that invokes nothing", blocks + "[x]\nexpand = [{ a = 1 }]\n", `x.expand[0]: expand takes an invocation or an array of them`},
+		{"a scalar", blocks + "[x]\nexpand = 5\n", `x.expand: expand takes an invocation or an array of them`},
+		{"each where it stands alone", blocks + "[x]\nexpand = { macro = \"Leg\", name = \"n\", each = { next = [\"a\"] } }\n", `x.expand: each expands only inside an array`},
+		{"under each", blocks + "[x]\ny = [{ macro = \"Leg\", name = \"n\", each = { expand = { macro = \"Pair\" } } }]\n", `each.expand: each takes arguments, not expand`},
+		{"a parameter of the name", "[macros.M]\nparams = { expand = \"int\" }\nbody = \"$expand\"\n", `parameter "expand": not a usable name`},
+		{"a key arguments spell", "[macros.M]\nparams = { k = \"string\" }\nbody = { \"$k\" = 1 }\n[x]\ny = { macro = \"M\", k = \"expand\" }\n", `arguments spell the key expand, which no table holds`},
+		{"in a body, read when defined", "[macros.M]\nbody = { expand = [1] }\n", `macro "M": body.expand[0]: expand takes an invocation or an array of them`},
+	} {
+		if _, err := ExpandDocument(parse(t, c.src)); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want %q", c.name, err, c.want)
+		}
+	}
+	var loose Set
+	if _, err := loose.Define(parse(t, "[macros.M]\nbody = { expand = [{ macro = \"Nope\" }] }\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := loose.Check(); err == nil || err.Error() != `macro "M": body.expand[0]: unknown macro "Nope"` {
+		t.Fatalf("Check of a body whose expand names no macro: %v", err)
+	}
+}

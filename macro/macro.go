@@ -21,6 +21,7 @@ const (
 	keyMacros = "macros"
 	keyInvoke = "macro"
 	keyEach   = "each"
+	keyExpand = "expand"
 )
 
 // DefaultMaxValues bounds the values one Expand writes, or the expansions
@@ -43,6 +44,7 @@ var (
 	errDefinitions = errors.New("[macros] is not allowed in this document")
 	errEach        = errors.New("each must be a table of arguments")
 	errEachValue   = errors.New("each expands only inside an array")
+	errExpand      = errors.New("expand takes an invocation or an array of them")
 	errNesting     = fmt.Errorf("nests deeper than %d", maxNesting)
 )
 
@@ -140,6 +142,7 @@ const (
 type node struct {
 	op      op
 	dynamic bool // opTable: a key is spelled from arguments
+	spread  bool // opTable: its expand is an array, where each may stand
 	late    bool // an each under it computes a column: a fold reads it after its siblings
 	slot    int
 	size    int
@@ -147,7 +150,7 @@ type node struct {
 	value   any
 	expr    *formula
 	segs    []segment
-	elems   []node
+	elems   []node  // opArray's elements; opInvoke's name and each; opTable's expand
 	fields  []field // sorted by key as written
 }
 
@@ -373,7 +376,7 @@ func (m *macro) build(def map[string]any, base *macro) error {
 			k, m.index = int(kindInt), m.index|1<<slot
 		}
 		switch {
-		case !validName(key) || key == keyInvoke || key == keyEach:
+		case !validName(key) || key == keyInvoke || key == keyEach || key == keyExpand:
 			return fmt.Errorf("parameter %s: not a usable name", quote(key))
 		case k < 0:
 			return fmt.Errorf("parameter %s: type must be one of %s, %s", quote(key), strings.Join(kindNames[:], ", "), typeIndex)
@@ -650,6 +653,16 @@ func (c *compiler) table(t map[string]any, depth int, keep bool) (node, bool, er
 	keys := sortedKeys(t)
 	_, invokes := t[keyInvoke]
 	n := node{op: opTable, size: 1}
+	// What expand brings is no field: an invocation takes the key as an
+	// argument, which no macro has, and an each has no place for it
+	if spread, expands := t[keyExpand]; expands && keep {
+		return n, false, at(errors.New("each takes arguments, not expand"), keyExpand)
+	} else if expands && !invokes {
+		keys, keep = slices.DeleteFunc(keys, func(k string) bool { return k == keyExpand }), true
+		if err := c.expansions(&n, spread, depth+1); err != nil {
+			return n, false, at(err, keyExpand)
+		}
+	}
 	if invokes || keep {
 		n.fields = make([]field, len(keys))
 	}
@@ -696,6 +709,31 @@ func (c *compiler) table(t map[string]any, depth int, keep bool) (node, bool, er
 		return node{op: opStatic, value: t, size: n.size, height: n.height}, true, nil
 	}
 	return n, false, nil
+}
+
+// expansions reads a table's expand into n: an invocation, or an array of
+// them, whose results' keys the table takes beside its own
+func (c *compiler) expansions(n *node, raw any, depth int) error {
+	list, listed := raw.([]any)
+	if n.spread = listed; !listed {
+		list = []any{raw}
+	}
+	for i, el := range list {
+		inv, ok := el.(map[string]any)
+		_, invokes := inv[keyInvoke]
+		sub, _, err := node{}, false, errExpand
+		if ok && invokes {
+			sub, _, err = c.table(inv, depth+1, false)
+		}
+		if err != nil && listed {
+			return atIndex(err, i)
+		} else if err != nil {
+			return err
+		}
+		n.elems = append(n.elems, sub)
+		n.size, n.height, n.late = n.size+sub.size, max(n.height, sub.height), n.late || sub.late
+	}
+	return nil
 }
 
 // invocation is a table holding the macro key: its name, its each table, and
@@ -841,6 +879,13 @@ func (s *Set) check(n *node, element bool) error {
 				return at(err, n.fields[i].key)
 			}
 		}
+		for i := range n.elems {
+			if err := s.check(&n.elems[i], n.spread); err != nil && n.spread {
+				return at(atIndex(err, i), keyExpand)
+			} else if err != nil {
+				return at(err, keyExpand)
+			}
+		}
 	case opInvoke:
 		return s.checkInvoke(n, element)
 	}
@@ -951,6 +996,9 @@ func (s *Set) ExpandOrigin(b *Budget, doc map[string]any) (map[string]any, *Orig
 // Origin is a part the document wrote as it stands.
 type Origin struct {
 	invoked bool
+	spread  bool               // an invocation under an expand key wrote it
+	element int                // which element of the key, -1 for one alone there
+	above   int                // the tables between its own and the one holding the key
 	keys    map[string]*Origin // a table's values with an invocation in or under them
 	spans   []span             // an array's written elements, where one of them invokes
 }
@@ -990,6 +1038,16 @@ func (o *Origin) Element(i int) (written int, of *Origin) {
 // Invoked reports that an invocation wrote o's part of the result, so nothing
 // under it is the document's.
 func (o *Origin) Invoked() bool { return o != nil && o.invoked }
+
+// Expand reports that the invocation is one under an expand key: element is its
+// place in that key's array, -1 where it stands there alone, and above counts
+// the tables between o's own and the one that holds the key, 0 for o's own.
+func (o *Origin) Expand() (element, above int, ok bool) {
+	if o == nil || !o.spread {
+		return 0, 0, false
+	}
+	return o.element, o.above, true
+}
 
 // under is an origin for a value under o's part, nil where none is kept
 func (o *Origin) under() *Origin {
@@ -1094,8 +1152,12 @@ func (e *expander) walk(v any, d int, o *Origin) (out any, h int, err error) {
 		}
 		out := make(map[string]any, len(v))
 		base := e.sorted(v)
+		spread, expands := v[keyExpand]
 		for i := base; i < base+len(v); i++ {
 			k := e.keys[i]
+			if k == keyExpand {
+				continue
+			}
 			under := o.under()
 			x, xh, err := e.walk(v[k], d+1, under)
 			if err != nil {
@@ -1109,6 +1171,11 @@ func (e *expander) walk(v any, d int, o *Origin) (out any, h int, err error) {
 			}
 		}
 		e.keys = e.keys[:base]
+		if expands {
+			if h, err = e.siblings(spread, out, d, h, o); err != nil {
+				return nil, 0, at(err, keyExpand)
+			}
+		}
 		return out, h + 1, nil
 	case []any:
 		if d >= maxNesting {
@@ -1163,6 +1230,96 @@ func (e *expander) element(el any, i, d int, out []any, h int, o *Origin) ([]any
 	return append(out, x), max(h, xh), atIndex(err, i)
 }
 
+// siblings expands a document table's expand, an invocation or an array of
+// them, and gives the table at depth d the keys of each result; h is the
+// nesting of the table's values, and o takes which invocation wrote what
+func (e *expander) siblings(raw any, out map[string]any, d, h int, o *Origin) (int, error) {
+	if inv, ok := raw.(map[string]any); ok {
+		if _, invokes := inv[keyInvoke]; !invokes {
+			return h, errExpand
+		}
+		x, xh, err := e.invokeRaw(inv, d, false, nil)
+		if err == nil {
+			err = join(out, x, o, -1)
+		}
+		return max(h, xh-1), err
+	}
+	var results []any
+	one := func(el any, i int) error {
+		inv, ok := el.(map[string]any)
+		if _, invokes := inv[keyInvoke]; !ok || !invokes {
+			return atIndex(errExpand, i)
+		}
+		_, xh, err := e.invokeRaw(inv, d, false, &results)
+		for _, x := range results {
+			if err == nil {
+				err = join(out, x, o, i)
+			}
+		}
+		results, h = results[:0], max(h, xh-1)
+		return atIndex(err, i)
+	}
+	switch list := raw.(type) {
+	case []any:
+		for i, el := range list {
+			if err := one(el, i); err != nil {
+				return h, err
+			}
+		}
+	case []map[string]any:
+		for i, el := range list {
+			if err := one(el, i); err != nil {
+				return h, err
+			}
+		}
+	default:
+		return h, errExpand
+	}
+	return h, nil
+}
+
+// join gives a table the keys of x, what element of its expand expanded to
+func join(out map[string]any, x any, o *Origin, element int) error {
+	table, ok := x.(map[string]any)
+	if !ok {
+		return fmt.Errorf("want a table to take keys from, got %s", kindName(x))
+	}
+	return merge(out, table, o, element, 0)
+}
+
+// merge moves src's keys into dst, a table meeting a table key by key at any
+// depth; two other values under one key are an error that names the key
+func merge(dst, src map[string]any, o *Origin, element, above int) error {
+	if o != nil && o.keys == nil {
+		o.keys = map[string]*Origin{}
+	}
+	for _, k := range sortedKeys(src) {
+		have, twice := dst[k]
+		if !twice {
+			if dst[k] = src[k]; o != nil {
+				o.keys[k] = &Origin{invoked: true, spread: true, element: element, above: above}
+			}
+			continue
+		}
+		a, _ := have.(map[string]any)
+		b, _ := src[k].(map[string]any)
+		if a == nil || b == nil {
+			return fmt.Errorf("key %s is written twice", quote(k))
+		}
+		var under *Origin
+		if o != nil {
+			if under = o.keys[k]; under == nil {
+				under = &Origin{}
+				o.keys[k] = under
+			}
+		}
+		if err := merge(a, b, under, element, above+1); err != nil {
+			return at(err, k)
+		}
+	}
+	return nil
+}
+
 // open finds the macro an invocation names
 func (e *expander) open(name any) (*macro, error) {
 	s, ok := name.(string)
@@ -1198,6 +1355,9 @@ func (e *expander) invokeRaw(inv map[string]any, d int, expanded bool, dst *[]an
 	lists, iterated := inv[keyEach]
 	if iterated && dst == nil {
 		return nil, 0, errEachValue
+	}
+	if table, _ := lists.(map[string]any); table[keyExpand] != nil {
+		return nil, 0, at(at(errors.New("each takes arguments, not expand"), keyExpand), keyEach)
 	}
 	m, err := e.open(inv[keyInvoke])
 	if err != nil {
@@ -1591,12 +1751,44 @@ func (e *expander) instTable(n *node, c *call, d int) (map[string]any, int, erro
 		}
 		if _, dup := out[key]; dup && n.dynamic {
 			return nil, 0, at(fmt.Errorf("key %s appears twice after substitution", quote(key)), f.key)
+		} else if key == keyExpand {
+			return nil, 0, at(fmt.Errorf("arguments spell the key %s, which no table holds", keyExpand), f.key)
 		}
 		v, vh, err := e.inst(&f.node, c, d+1)
 		if err != nil {
 			return nil, 0, at(err, f.key)
 		}
 		out[key], h = v, max(h, vh)
+	}
+	// What its expand brings: each invocation's result a table of keys
+	var results []any
+	for i := range n.elems {
+		el, dst := &n.elems[i], &results
+		if !n.spread {
+			dst = nil
+		}
+		var x any
+		var xh int
+		var err error
+		if el.op == opInvoke {
+			x, xh, err = e.invokeNode(el, c, d, dst)
+		} else if x, xh, err = e.instTable(el, c, d); err == nil {
+			// Its keys were spelled from arguments: it holds the macro key as written
+			x, xh, err = e.invokeRaw(x.(map[string]any), d, true, dst)
+		}
+		if dst == nil {
+			results = append(results, x)
+		}
+		for _, x := range results {
+			if err == nil {
+				err = join(out, x, nil, i)
+			}
+		}
+		if results, h = results[:0], max(h, xh-1); err != nil && n.spread {
+			return nil, 0, at(atIndex(err, i), keyExpand)
+		} else if err != nil {
+			return nil, 0, at(err, keyExpand)
+		}
 	}
 	return out, h + 1, nil
 }
@@ -2501,8 +2693,8 @@ func (f *folder) match(n *node, fr frame, x any, here bool) bool {
 		f.shut -= shut
 		return ok && to == len(kids)
 	case opTable:
-		if here && (p == nil || !p.table) {
-			return false
+		if here && (p == nil || !p.table) || len(n.elems) > 0 {
+			return false // what an expand brings is never read back
 		}
 		var keys []string
 		var kids []any
