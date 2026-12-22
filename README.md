@@ -243,6 +243,9 @@ err = toml.Decode(doc, &target)
 set := macro.NewSet()       // one set shared by several documents
 err = set.Define(library)   // takes library's [macros]; a name defined twice is an error
 doc, err = set.Expand(doc)  // doc defines none; its invocations use the set
+
+var b macro.Budget          // one bound for a group of documents
+doc, err = set.ExpandIn(&b, doc)
 ```
 
 A macro is data in the document, expanded on the parsed tree between `Parse`
@@ -365,17 +368,20 @@ documents given, so equal bytes expand to equal trees.
 with the document or the set: writing over a result reaches neither. Arrays
 come back as `[]any`, whatever form the parser gave them. `Expand` refuses a
 document holding `[macros]` that `Define` has not taken, so a file meant only
-to invoke cannot define. The zero `Set` is an empty one; a set is not for
-concurrent use.
+to invoke cannot define. The zero `Set` is an empty one. Once defined a set is
+only read, so any number of goroutines may expand and fold through it;
+`Define` is not for concurrent use.
 
 A document may come from a peer, so every expansion is bounded, and passing a
 bound is an error:
 
 - a macro reached again through its own expansion, and invocations nested
   deeper than 32, a base being one;
-- `Set.MaxValues` values written through one set, `DefaultMaxValues` (2^18)
+- `Set.MaxValues` values written by one `Expand`, `DefaultMaxValues` (2^18)
   when zero: each value a body writes, a copied argument's or default's among
-  them, summed over every `Expand`, so a set's documents share one budget;
+  them. `ExpandIn` spends a `Budget` in that budget's place: the documents
+  expanded under one `Budget` share its `Max`, and its `Spent` is what they
+  wrote. A loader whose files must be bounded together passes them one;
 - a result nested deeper than 1000 levels, which is what `Decode` and `Marshal`
   take, and a document nested so before it expands;
 - a macro of more than 64 parameters, those a base leaves open among them;
@@ -440,9 +446,8 @@ folded, err := set.Fold(value) // expands to value again
   `each` is read back.
 
 `Fold` does not modify its value, and its result shares no table or array with
-the value or the set; arrays come back as `[]any`. It spends none of the set's
-budget, and what it writes expands within `Set.MaxValues` through a set that
-has spent nothing. It refuses what `Expand` refuses, a value holding `[macros]`
+the value or the set; arrays come back as `[]any`. It spends no caller's
+budget, and what it writes expands within `Set.MaxValues`. It refuses what `Expand` refuses, a value holding `[macros]`
 or nested deeper than 1000 levels, and it is bounded: a fold takes at most 64
 steps, a value read, compared or written, for each value of its input times
 each value the set's macros hold, and passing that is an error.

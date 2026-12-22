@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lixenwraith/toml"
@@ -220,10 +221,10 @@ func TestDefinitionsBelongToTheSet(t *testing.T) {
 	}
 }
 
-// Doubling bodies grow exponentially in the invocation depth; the set's budget
-// stops them long before memory does. Invocation nesting, a result's nesting
-// and a macro's parameters have ceilings of their own, and MaxValues moves the
-// budget.
+// Doubling bodies grow exponentially in the invocation depth; an expansion's
+// budget stops them long before memory does. Invocation nesting, a result's
+// nesting and a macro's parameters have ceilings of their own, and MaxValues
+// moves the budget, which each Expand has to itself.
 func TestExpansionIsBounded(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("[macros.M0]\nbody = [1, 2, 3, 4, 5, 6, 7, 8]\n")
@@ -263,11 +264,62 @@ func TestExpansionIsBounded(t *testing.T) {
 	if err := s.Define(parse(t, "[macros.M]\nbody = [1, 2, 3]\n")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Expand(parse(t, "a = { macro = \"M\" }\nb = { macro = \"M\" }\n")); err != nil {
-		t.Fatalf("eight values within a budget of eight: %v", err)
+	two := parse(t, "a = { macro = \"M\" }\nb = { macro = \"M\" }\n")
+	for range 2 {
+		if _, err := s.Expand(two); err != nil {
+			t.Fatalf("eight values within a budget of eight: %v", err)
+		}
 	}
-	if _, err := s.Expand(parse(t, "a = { macro = \"M\" }\n")); err == nil || !strings.Contains(err.Error(), "expansion exceeds 8 values") {
+	three := parse(t, "a = { macro = \"M\" }\nb = { macro = \"M\" }\nc = { macro = \"M\" }\n")
+	if _, err := s.Expand(three); err == nil || !strings.Contains(err.Error(), "expansion exceeds 8 values") {
 		t.Fatalf("a ninth value: %v", err)
+	}
+}
+
+// A set is only read once it is defined, so goroutines share one: CI's race
+// run is what this test is for.
+func TestADefinedSetServesGoroutines(t *testing.T) {
+	doc := parse(t, bank(2))
+	var s Set
+	if err := s.Define(doc); err != nil {
+		t.Fatal(err)
+	}
+	want, err := s.Expand(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			got, err := s.Expand(doc)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("a concurrent expansion differs: %v", err)
+			}
+			if _, err := s.Fold(got); err != nil {
+				t.Errorf("a concurrent fold: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// The documents expanded under one Budget share its bound, a scenario's files
+// among them, and its Spent is what they wrote.
+func TestABudgetBoundsTheExpansionsGivenIt(t *testing.T) {
+	var s Set
+	if err := s.Define(parse(t, "[macros.M]\nbody = [1, 2, 3]\n")); err != nil {
+		t.Fatal(err)
+	}
+	b := &Budget{Max: 8}
+	if _, err := s.ExpandIn(b, parse(t, "a = { macro = \"M\" }\nb = { macro = \"M\" }\n")); err != nil || b.Spent != 8 {
+		t.Fatalf("eight values within a budget of eight: %v, spent %d", err, b.Spent)
+	}
+	one := parse(t, "a = { macro = \"M\" }\n")
+	if _, err := s.ExpandIn(b, one); err == nil || !strings.Contains(err.Error(), "expansion exceeds 8 values") {
+		t.Fatalf("a ninth value through the same budget: %v", err)
+	}
+	if _, err := s.Expand(one); err != nil {
+		t.Fatalf("a budget spent leaves the set's own expansions alone: %v", err)
 	}
 }
 
@@ -455,8 +507,9 @@ func through(t *testing.T, src string) (map[string]any, int, error) {
 	if err := s.Define(doc); err != nil {
 		return nil, 0, err
 	}
-	out, err := s.Expand(doc)
-	return out, s.spent, err
+	b := &Budget{}
+	out, err := s.ExpandIn(b, doc)
+	return out, b.Spent, err
 }
 
 // await is the base the tests below write macros over: a parameter of each
@@ -1062,7 +1115,6 @@ func folds(t *testing.T, src, want string) {
 	if w := normalize(parse(t, want)); err != nil || !reflect.DeepEqual(got, w) {
 		t.Fatalf("fold\n got %v (%v)\nwant %v", got, err, w)
 	}
-	s.spent = 0
 	back, err := s.Expand(got.(map[string]any))
 	if err != nil || !covers(back, value) {
 		t.Fatalf("the fold expands to %v (%v), not %v", back, err, value)
@@ -1413,7 +1465,6 @@ func TestAFoldSharesNothing(t *testing.T) {
 	hold(t, held, got)
 	hold(t, held, value)
 	scribble(got)
-	s.spent = 0
 	if again, err := s.Expand(doc); err != nil || !reflect.DeepEqual(value, kept) || !reflect.DeepEqual(again, kept) {
 		t.Fatalf("writing over a fold reached its value or the set (%v)", err)
 	}
@@ -1512,7 +1563,6 @@ func FuzzFold(f *testing.F) {
 			held := map[uintptr]bool{}
 			hold(t, held, folded)
 			hold(t, held, in)
-			s.spent = 0
 			back, err := s.Expand(folded.(map[string]any))
 			if err != nil {
 				t.Fatalf("the fold %v does not expand: %v", folded, err)

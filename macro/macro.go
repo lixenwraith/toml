@@ -23,7 +23,8 @@ const (
 	keyEach   = "each"
 )
 
-// DefaultMaxValues bounds the values the expansions through one Set write.
+// DefaultMaxValues bounds the values one Expand writes, or the expansions
+// under one Budget.
 const DefaultMaxValues = 1 << 18
 
 // Bounds no document can exceed: invocation nesting, the nesting of a result,
@@ -150,14 +151,21 @@ type segment struct {
 }
 
 // Set holds the macros a group of documents may invoke. The zero value is an
-// empty set; a set is not for concurrent use.
+// empty set. Once defined a set is only read: any number of goroutines may
+// expand and fold through it, but Define is not for concurrent use.
 type Set struct {
-	// MaxValues bounds the values every Expand through the set may write
-	// together; 0 means DefaultMaxValues
+	// MaxValues bounds the values one Expand may write, and what a Fold
+	// writes; 0 means DefaultMaxValues
 	MaxValues int
 	macros    map[string]*macro
-	spent     int
 	open      int // parameters its macros take from their bases
+}
+
+// Budget bounds the values the expansions given it write together. The zero
+// value bounds them at DefaultMaxValues.
+type Budget struct {
+	Max   int // the most they may write; 0 means DefaultMaxValues
+	Spent int // what they have written
 }
 
 func NewSet() *Set { return &Set{} }
@@ -609,16 +617,24 @@ func measure(v any) (size, height int) {
 	return size, height + 1
 }
 
-// Expand returns doc with every invocation replaced. doc is not modified, and
-// the result shares no table or array with it or with the set. Arrays come back
-// as []any, whatever form the parser gave them.
+// Expand returns doc with every invocation replaced, under a budget of its own
+// of MaxValues. doc is not modified, and the result shares no table or array
+// with it or with the set. Arrays come back as []any, whatever form the parser
+// gave them.
 func (s *Set) Expand(doc map[string]any) (map[string]any, error) {
+	return s.ExpandIn(&Budget{Max: s.MaxValues}, doc)
+}
+
+// ExpandIn is Expand under b in place of a budget of the call's own: the
+// documents expanded under one Budget are bounded together, and its Spent is
+// what they wrote.
+func (s *Set) ExpandIn(b *Budget, doc map[string]any) (map[string]any, error) {
 	if _, ok := doc[keyMacros]; ok {
 		return nil, errDefinitions
 	}
-	e := expander{set: s, limit: cmp.Or(s.MaxValues, DefaultMaxValues)}
+	e := expander{set: s, limit: cmp.Or(b.Max, DefaultMaxValues), spent: b.Spent}
 	out, _, err := e.walk(doc, 0)
-	if err != nil {
+	if b.Spent = e.spent; err != nil {
 		if _, ok := err.(*pathError); !ok {
 			err = &pathError{err: err}
 		}
@@ -634,6 +650,7 @@ func (s *Set) Expand(doc map[string]any) (map[string]any, error) {
 type expander struct {
 	set   *Set
 	limit int
+	spent int      // of its budget
 	stack []string // macros being expanded, outermost first
 	args  []arg    // the arguments of the invocations being expanded, a call each
 	keys  []string // the sorted keys of the tables being read, a run each
@@ -656,11 +673,11 @@ type call struct {
 }
 
 func (e *expander) spend(n int) error {
-	if n > e.limit-e.set.spent {
-		e.set.spent = max(e.set.spent, e.limit)
+	if n > e.limit-e.spent {
+		e.spent = max(e.spent, e.limit)
 		return fmt.Errorf("expansion exceeds %d values", e.limit)
 	}
-	e.set.spent += n
+	e.spent += n
 	return nil
 }
 
@@ -1266,8 +1283,8 @@ type frame struct {
 }
 
 type folder struct {
-	own     Set // the set's macros under a budget of the fold's own
-	exp     expander
+	set     *Set
+	exp     expander // spends a budget of the fold's own
 	tables  []shape  // by name: the macros a table may be an invocation of
 	splices []*macro // those whose expansion an array takes element by element
 	next    []int    // where in an array each of splices is tried next
@@ -1308,8 +1325,8 @@ func (s *Set) Fold(v any) (any, error) {
 			return nil, errDefinitions
 		}
 	}
-	f := folder{own: Set{MaxValues: s.MaxValues, macros: s.macros}}
-	f.exp.set = &f.own
+	f := folder{set: s}
+	f.exp.set = s
 	if err := f.tally(v, 0); err != nil {
 		return nil, err
 	}
@@ -1662,8 +1679,8 @@ func (f *folder) holds(v, x any, kids []any, d int) bool {
 		return false
 	}
 	e := &f.exp
-	e.limit = min(cmp.Or(f.own.MaxValues, DefaultMaxValues), f.limit-f.steps)
-	e.stack, e.args, e.keys, f.own.spent = e.stack[:0], e.args[:0], e.keys[:0], 0
+	e.limit = min(cmp.Or(f.set.MaxValues, DefaultMaxValues), f.limit-f.steps)
+	e.stack, e.args, e.keys, e.spent = e.stack[:0], e.args[:0], e.keys[:0], 0
 	var out any
 	var err error
 	if kids == nil {
@@ -1671,7 +1688,7 @@ func (f *folder) holds(v, x any, kids []any, d int) bool {
 	} else if out, _, err = e.element(v, 0, d, nil, 0); err == nil && len(out.([]any)) != len(kids) {
 		err = errEach
 	}
-	if f.steps += f.own.spent; err != nil || !f.step() {
+	if f.steps += e.spent; err != nil || !f.step() {
 		return false
 	}
 	if kids == nil {
@@ -1746,7 +1763,7 @@ func (f *folder) leave(fr frame) {
 // name is spelled from arguments, which is left alone.
 func (f *folder) invoke(n *node, fr frame) (frame, bool) {
 	name, _ := n.elems[0].value.(string)
-	m := f.own.macros[name]
+	m := f.set.macros[name]
 	if n.elems[0].op != opValue || m == nil || f.depth >= maxDepth {
 		return frame{}, false
 	}
