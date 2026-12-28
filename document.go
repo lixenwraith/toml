@@ -21,6 +21,9 @@ func (k Key) String() string {
 	if len(k) == 1 && isBareKey(k[0]) {
 		return k[0]
 	}
+	if !slices.ContainsFunc(k, func(s string) bool { return !isBareKey(s) }) {
+		return strings.Join(k, ".") // one allocation, where the encoder takes three
+	}
 	var e encoder
 	for i, s := range k {
 		if i > 0 {
