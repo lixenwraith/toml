@@ -45,6 +45,7 @@ func (l *Lexer) NextToken() Token {
 func (l *Lexer) scan(t *Token) {
 	l.skipWhitespace()
 	start := l.pos
+	t.Col = l.col // where the token starts: nothing that reads it on sets one
 	l.next(t)
 	t.Pos, t.End = start, l.pos
 }
@@ -109,7 +110,7 @@ func (l *Lexer) mark(t *Token, typ TokenType, literal string) {
 }
 
 func (l *Lexer) readNumber(t *Token) {
-	start, startCol := l.pos, l.col
+	start := l.pos
 	i := start
 	if c := l.input[i]; c == '+' || c == '-' {
 		i++
@@ -135,10 +136,10 @@ func (l *Lexer) readNumber(t *Token) {
 			}
 			l.skipTo(j)
 			if j == i {
-				*t = Token{Type: TokenError, Literal: none, Line: l.line, Col: startCol}
+				l.set(t, TokenError, none)
 				return
 			}
-			l.number(t, TokenInteger, start, startCol)
+			l.number(t, TokenInteger, start)
 			return
 		}
 	}
@@ -150,7 +151,7 @@ func (l *Lexer) readNumber(t *Token) {
 		typ, i = TokenFloat, l.digits(i+1)
 		if l.byteAt(i) == '.' && isDigit(rune(l.byteAt(i+1))) {
 			l.skipTo(i)
-			*t = Token{Type: TokenError, Literal: "invalid number: multiple decimal points", Line: l.line, Col: startCol}
+			l.set(t, TokenError, "invalid number: multiple decimal points")
 			return
 		}
 	}
@@ -165,11 +166,11 @@ func (l *Lexer) readNumber(t *Token) {
 		}
 	}
 	l.skipTo(i)
-	l.number(t, typ, start, startCol)
+	l.number(t, typ, start)
 }
 
-func (l *Lexer) number(t *Token, typ TokenType, start, col int) {
-	t.Type, t.Literal, t.Line, t.Col = typ, "", l.line, col
+func (l *Lexer) number(t *Token, typ TokenType, start int) {
+	l.set(t, typ, "")
 	if l.mode == full {
 		t.Literal = string(l.input[start:l.pos])
 	}
@@ -234,10 +235,10 @@ func (l *Lexer) text(a, b int) string {
 	return l.words.String()[at:]
 }
 
-// set makes t the token that ends at the lexer's column, a field at a time:
-// a Token assigned whole is moved through the collector's barrier
+// set makes t a token on the lexer's line, a field at a time: a Token assigned
+// whole is moved through the collector's barrier
 func (l *Lexer) set(t *Token, typ TokenType, literal string) {
-	t.Type, t.Literal, t.Line, t.Col = typ, literal, l.line, max(l.col-len(literal), 0)
+	t.Type, t.Literal, t.Line = typ, literal, l.line
 }
 
 func (l *Lexer) advance() rune {

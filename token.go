@@ -30,7 +30,9 @@ const (
 	TokenNewline  // \n
 )
 
-// Token represents a lexical token; Pos and End are its byte offsets in the input
+// Token represents a lexical token. Pos and End are its byte offsets in the
+// input, Col the column it starts at, in runes from 0 and past a byte order
+// mark, and Line its line from 1, a newline's the one it opens.
 type Token struct {
 	Type     TokenType
 	Literal  string
