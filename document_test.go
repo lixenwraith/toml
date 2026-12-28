@@ -1077,6 +1077,9 @@ func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 		{"out of an inline table, off a line that stays", "m = {\n  # c\n  old = [\n    1, # c\n  ], k = 2,\n}\n",
 			Key{"m", "old"}, Key{"new"},
 			"m = {\n  # c\n  k = 2,\n}\nnew = [\n    1, # c\n  ]\n"},
+		{"out of an inline table, a comment before its comma", "m={b=1#\n,a=[{d=1}]}",
+			Key{"m", "b"}, Key{"moved", "to", "b"},
+			"m={a=[{d=1}]}\n\n[moved.to]\n#\nb = 1\n"},
 		{"into an inline table", "# about old\nold = [\n  1, # one\n] # end\n\n# about n\nn = { a = { b = 1 } }\n",
 			Key{"old"}, Key{"n", "a", "c", "d"},
 			"# about n\n# about old\n# end\nn = { a = { b = 1, c.d = [\n  1, # one\n] } }\n"},
@@ -1166,6 +1169,7 @@ func FuzzDocument(f *testing.F) {
 		"[[r]]\nm = { a = 1 }\n[r.s]\nx = 1\n[[r.t]]\ny = 1\n[o]\n[[r]]\nm.a = 2\n# end\n",
 		"# a\na.b = 1 # b\n\n[p]\n# c\na.c = [\n  2, # two\n]\nq = { a.d = 3, \"e f\" = { g = 0x4 } }\n[p.a.h]\ni = 5\n\n# end\n",
 		"\ufeff\ufeffa = 1\n",
+		"m={b=1#\n,a=[{d=1}]}",
 	} {
 		f.Add([]byte(s))
 	}

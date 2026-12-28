@@ -1855,7 +1855,7 @@ func (d *Document) Rename(from, to Key) (bool, error) {
 					keep(part.from, len(from)-len(rest))
 				default:
 					holder = i
-					moves = append(moves, moved{stmt: -1, key: slices.Concat(to, part.key[len(rest):]), above: [2]int{part.lead, part.from}, value: [2]int{part.value.from, part.value.to}, after: [2]int{part.after(), part.end}})
+					moves = append(moves, moved{stmt: -1, key: slices.Concat(to, part.key[len(rest):]), above: [2]int{part.lead, part.from}, value: [2]int{part.value.from, part.value.to}, after: [2]int{part.to, part.end}})
 				}
 			}
 		}
@@ -1916,7 +1916,7 @@ func (d *Document) Rename(from, to Key) (bool, error) {
 // was: its value, and what goes with it above its key and after its value. A
 // statement's are its lines, and its run's comments where the run goes whole;
 // stmt is -1 for a key of an inline table, whose are the lines above it and
-// its line's end.
+// all from its value to its line's end, its comma wherever that stands.
 type moved struct {
 	stmt                int
 	key                 Key

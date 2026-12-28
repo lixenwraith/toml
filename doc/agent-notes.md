@@ -88,8 +88,11 @@ instead.
   `cannot extend inline table`. `Rename` moves such a key into the value.
 - A key that leaves an inline table takes the lines above it and its line's
   end, unless it shares that line: `emit` hands them to the part beside it.
-  `Rename` asks no rule which: it counts the value's comments before and after
-  the delete, less those inside a value that moves, and carries the difference.
+  What stands between its value and its comma, a comment where the comma is on
+  a later line, goes with it always. `Rename` asks no rule which: it counts the
+  value's comments before and after the delete, less those inside a value that
+  moves, and carries that many of those it reads beside the key, the lines
+  above it and all from its value's end to its line's end.
 - FuzzDocument takes an error from a rename only where the tree cannot hold it
   or a header would go inside an inline value. While it let every rename into an
   inline table fail, the fault above went unseen. Mutated bytes seldom build
