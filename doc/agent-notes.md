@@ -41,3 +41,25 @@ instead.
 - On a shared machine `BenchmarkExpand` and `BenchmarkFold` vary by a third
   from run to run. Compare allocations, and take times back to back, several
   rounds each.
+
+## The parser and the Document
+
+- A `Token` is seven words and is returned through memory: each call it passes
+  through copies it. Fill it in place (`Lexer.scan`), and assign a struct that
+  holds a pointer a field at a time: assigned whole it goes through the
+  collector's bulk barrier while it marks, which on one pinned core is most of
+  an allocating benchmark.
+- The tests call unexported names (`statement.path()`, `d.stmts`, `d.inline`,
+  `d.foot`, `same`, `with`, `value`, `bom`, `Key.under`), and FuzzDocument keeps
+  `c.stmts` and `c.Tree()` across an edit: an edit makes a new Document's
+  slices and never rewrites the old ones.
+- A decode into a map destination names whichever fault the map ranges to
+  first, so two runs of one binary disagree: compare such errors as sets.
+- `Delete` matches a key by its spelling, so a key holding a byte that is no
+  UTF-8 matches the statement spelled with U+FFFD there (`spelled`).
+- A change to the lexer, the parser, the Document or the decoder is held to the
+  last release by a property test kept outside the tree: both packages, the
+  release's copied under another import path, are fed the same generated and
+  mutated documents, and every result, error text and edited byte must agree.
+- Keys and strings are cut from buffers of up to 1 KB (`chunk` in lexer.go), so
+  a string kept from a tree that is dropped keeps its neighbors' bytes too.
