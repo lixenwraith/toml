@@ -12,14 +12,23 @@ type Lexer struct {
 	pos   int
 	line  int
 	col   int
-	// lean is a parser's lexer: a comment or number carries no Literal, the parser
-	// reading what it needs from Pos and End, so neither allocates
-	lean bool
+	// mode is which tokens carry their text as a Literal: a reader that takes it
+	// from Pos and End asks for less, and the lexer allocates none of the rest
+	mode uint8
 	// words holds the keys and strings a lean lexer has read from wordsAt on,
 	// one after another, each cut from it
 	words   *strings.Builder
 	wordsAt int
 }
+
+// A lexer's modes. A lean one, a parser's, gives a comment or a number no
+// Literal; a bare one none to a key or a string either, but for a string with
+// escapes, which reads as no part of the input.
+const (
+	full = iota
+	lean
+	bare
+)
 
 func NewLexer(input []byte) *Lexer {
 	return &Lexer{input: input, line: 1}
@@ -36,6 +45,7 @@ func (l *Lexer) NextToken() Token {
 func (l *Lexer) scan(t *Token) {
 	l.skipWhitespace()
 	start := l.pos
+	t.Col = l.col // where the token starts: nothing that reads it on sets one
 	l.next(t)
 	t.Pos, t.End = start, l.pos
 }
@@ -100,7 +110,7 @@ func (l *Lexer) mark(t *Token, typ TokenType, literal string) {
 }
 
 func (l *Lexer) readNumber(t *Token) {
-	start, startCol := l.pos, l.col
+	start := l.pos
 	i := start
 	if c := l.input[i]; c == '+' || c == '-' {
 		i++
@@ -126,10 +136,10 @@ func (l *Lexer) readNumber(t *Token) {
 			}
 			l.skipTo(j)
 			if j == i {
-				*t = Token{Type: TokenError, Literal: none, Line: l.line, Col: startCol}
+				l.set(t, TokenError, none)
 				return
 			}
-			l.number(t, TokenInteger, start, startCol)
+			l.number(t, TokenInteger, start)
 			return
 		}
 	}
@@ -141,7 +151,7 @@ func (l *Lexer) readNumber(t *Token) {
 		typ, i = TokenFloat, l.digits(i+1)
 		if l.byteAt(i) == '.' && isDigit(rune(l.byteAt(i+1))) {
 			l.skipTo(i)
-			*t = Token{Type: TokenError, Literal: "invalid number: multiple decimal points", Line: l.line, Col: startCol}
+			l.set(t, TokenError, "invalid number: multiple decimal points")
 			return
 		}
 	}
@@ -156,12 +166,12 @@ func (l *Lexer) readNumber(t *Token) {
 		}
 	}
 	l.skipTo(i)
-	l.number(t, typ, start, startCol)
+	l.number(t, typ, start)
 }
 
-func (l *Lexer) number(t *Token, typ TokenType, start, col int) {
-	t.Type, t.Literal, t.Line, t.Col = typ, "", l.line, col
-	if !l.lean {
+func (l *Lexer) number(t *Token, typ TokenType, start int) {
+	l.set(t, typ, "")
+	if l.mode == full {
 		t.Literal = string(l.input[start:l.pos])
 	}
 }
@@ -203,7 +213,10 @@ const chunk = 1 << 10
 // allocation for a run of keys and strings, where each took its own.
 func (l *Lexer) text(a, b int) string {
 	n := b - a
-	if !l.lean || n == 0 || n > chunk/4 {
+	if l.mode != lean || n == 0 || n > chunk/4 {
+		if l.mode == bare {
+			return ""
+		}
 		return string(l.input[a:b])
 	}
 	if l.words == nil || l.words.Cap()-l.words.Len() < n {
@@ -222,10 +235,10 @@ func (l *Lexer) text(a, b int) string {
 	return l.words.String()[at:]
 }
 
-// set makes t the token that ends at the lexer's column, a field at a time:
-// a Token assigned whole is moved through the collector's barrier
+// set makes t a token on the lexer's line, a field at a time: a Token assigned
+// whole is moved through the collector's barrier
 func (l *Lexer) set(t *Token, typ TokenType, literal string) {
-	t.Type, t.Literal, t.Line, t.Col = typ, literal, l.line, max(l.col-len(literal), 0)
+	t.Type, t.Literal, t.Line = typ, literal, l.line
 }
 
 func (l *Lexer) advance() rune {
@@ -295,29 +308,29 @@ func (l *Lexer) skipWhitespace() {
 // readComment refuses control characters but tab, as TOML does: an ESC or a
 // lone CR in a comment can hide the key after it from a reader.
 func (l *Lexer) readComment(t *Token) {
-	l.advance() // '#'
-	start := l.pos
-	for l.pos < len(l.input) {
-		c := l.input[l.pos]
-		if c == '\n' || c == '\r' && l.byteAt(l.pos+1) == '\n' {
+	start := l.pos + 1 // past its #
+	i, bad, high := start, false, byte(0)
+	for ; i < len(l.input); i++ {
+		c := l.input[i]
+		if c < 0x20 && c != '\t' || c == 0x7f {
+			bad = c != '\n' && (c != '\r' || l.byteAt(i+1) != '\n')
 			break
 		}
-		if c < 0x20 && c != '\t' || c == 0x7f {
-			l.set(t, TokenError, fmt.Sprintf("control character %q in comment", rune(c)))
-			return
-		}
-		w := 1
-		if c >= utf8.RuneSelf {
-			_, w = utf8.DecodeRune(l.input[l.pos:])
-		}
-		l.pos += w
-		l.col++
+		high |= c
 	}
-	if l.lean {
+	// A column a rune: one read past ASCII is counted again, by its runes
+	if l.col += 1 + i - start; high >= utf8.RuneSelf {
+		l.col += utf8.RuneCount(l.input[start:i]) - (i - start)
+	}
+	l.pos = i
+	switch {
+	case bad:
+		l.set(t, TokenError, fmt.Sprintf("control character %q in comment", rune(l.input[i])))
+	case l.mode != full:
 		l.set(t, TokenComment, "")
-		return
+	default:
+		l.set(t, TokenComment, string(l.input[start:i]))
 	}
-	l.set(t, TokenComment, string(l.input[start:l.pos]))
 }
 
 // readString takes a string without escapes in one allocation, the string itself

@@ -206,6 +206,29 @@ func BenchmarkFormat(b *testing.B) {
 	}
 }
 
+// BenchmarkLine is the line of a document's last key: the text read once, to
+// its end
+func BenchmarkLine(b *testing.B) {
+	for _, c := range []struct {
+		name string
+		data []byte
+		path []any
+	}{
+		{"settings", []byte(benchSettings), []any{"play", "hud"}},
+		{"scenario", scenarioDoc(64), []any{"states", "S63", "transitions", 1, "weight"}},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.SetBytes(int64(len(c.data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if Line(c.data, c.path...) == 0 {
+					b.Fatal("no line")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkParseDocument(b *testing.B) {
 	data := []byte(benchSettings)
 	b.SetBytes(int64(len(data)))

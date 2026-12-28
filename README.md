@@ -24,6 +24,7 @@ and unexported fields are ignored; `Unmapped(data, &target)` names the keys a
 parsed value holds that no field takes, and a caller refusing them returns
 `UnknownKeys(keys)`, which quotes each. A decode error names where it failed by
 the key path the document spells: `rooms[1].width: cannot convert string to int`.
+`Line(data, "rooms", 1, "width")` gives the line of the text that writes it.
 
 ## Values and conversions
 
@@ -70,7 +71,8 @@ and `\xHH` decode too. The encoder escapes the runes that can hide text, as
 `Format` does (below). Invalid UTF-8 and unescaped control characters in
 strings are rejected, as are control characters other than tab in comments and
 a carriage return outside CRLF. A byte order mark that opens the input is read
-past, and a `Document` leaves it out. Encoding and typed decoding
+past, and a `Document` leaves it out; another, there or further in, is refused.
+Encoding and typed decoding
 have recursion bounds (1000 levels), so cyclic traversals fail instead of
 overflowing the stack. Parsing bounds individual value nesting and dotted paths;
 combining paths can still produce trees that exceed the encoder's bound. A
@@ -216,9 +218,18 @@ split at the widest gap.
   `Line(fault.Path...)`. A key is at its own text, as a statement, under a
   header or inside an inline table; a table at its header, else at the first
   statement that makes it; an element where it starts, a table of an array of
-  tables at its `[[header]]`. No position is kept for it: it counts the lines
-  above a statement and reads the one value a path goes inside again, which
-  suits an error's text and not a loop.
+  tables at its `[[header]]`.
+  - It is the function `Line(data, path...)` on the document's bytes, which
+    needs no `Document`: a program that parses a file and edits none asks it of
+    the text, and links nothing of the editing.
+  - No position is kept for it: a call reads the whole text once, and allocates
+    nothing but a string written with escapes, which suits an error's text and
+    not a loop.
+  - It is 0 for a text of which `Parse` refuses a token or a statement's
+    form, wherever the fault stands. It holds no table: what `Parse` refuses
+    of the tables keys make, a key set twice, a table that cannot be extended,
+    more tables than its bound, is read as written, a key at its own text and
+    the first of one set twice.
 - `Unmapped` names the keys no field of the destination takes, matched as `Decode`
   matches them (tags, then field names; unexported and `-` fields take nothing),
   each once and sorted. A map or interface destination takes every key under it;
@@ -227,7 +238,8 @@ split at the widest gap.
 - `Key` is a dotted path, one segment per part; `Key.String` spells it as a
   document would, quoting segments that need it.
 
-A token's `Pos` and `End` are its byte offsets in the input.
+A token's `Pos` and `End` are its byte offsets in the input, and its `Col` the
+column it starts at, in runes from 0 and past a byte order mark.
 
 ## Formatting
 

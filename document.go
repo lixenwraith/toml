@@ -93,7 +93,11 @@ func (s statement) pathIn(buf Key) Key {
 // ParseDocument parses data as Parse does and keeps it for editing, less a byte
 // order mark that opens it; an edit writes a new slice, never into data
 func ParseDocument(data []byte) (*Document, error) {
-	return readDocument(bytes.TrimPrefix(data, bom))
+	text := bytes.TrimPrefix(data, bom)
+	if bytes.HasPrefix(text, bom) { // the parser reads past one mark, and meets a second as Parse does
+		text = data
+	}
+	return readDocument(text)
 }
 
 // readDocument parses data into a Document, its statements kept as the parser
@@ -469,128 +473,9 @@ func (d *Document) Comments(key Key) [][]byte {
 	return out
 }
 
-// Line is the 1-based line on which the document writes what path names, 0 where
-// it writes none. A step is a key, a string, or an int: the index of an array's
-// element or of a table of an array of tables. A key is at its own text, a table
-// at its header, else at the first statement that makes it, an element where it
-// starts.
-func (d *Document) Line(path ...any) int {
-	at := d.written(nil, nil, path)
-	if at < 0 {
-		return 0
-	}
-	return bytes.Count(d.data[:at], []byte("\n")) + 1
-}
-
-// written is the byte at which the statements of w write what steps name under
-// key, -1 for none
-func (d *Document) written(w where, key Key, steps []any) int {
-	for len(steps) > 0 {
-		k, ok := steps[0].(string)
-		if !ok {
-			break
-		}
-		key, steps = append(key, k), steps[1:]
-	}
-	index, last := 0, len(steps) == 0 // the [[key]] headers to pass before the one named
-	if !last {
-		var ok bool
-		if index, ok = steps[0].(int); !ok {
-			return -1
-		}
-	}
-	if len(key) == 0 {
-		return -1
-	}
-	own, lo, hi := d.span(w)
-	head, first := -1, -1 // the header naming key, and the first statement at or under it
-	for i := lo; i < hi; i++ {
-		s := d.stmts[i]
-		var buf [8]string
-		p := s.pathIn(buf[:0])
-		names := s.header && len(p) == len(key)
-		switch {
-		case s.header && s.array && i != own && len(p) < len(key) && key.under(p):
-			return -1 // under an array of tables, and no index says which
-		case !s.header && key.under(p):
-			if last && len(p) == len(key) {
-				return s.start
-			}
-			sh := d.shapeOf(s.value[0])
-			return sh.written(s.start, key[len(p):], steps)
-		case !p.under(key):
-		case last && names && !s.array && head < 0:
-			head = i
-		case last && first < 0:
-			first = i
-		case last || !names || !s.array:
-		case index != 0:
-			index--
-		case len(steps) == 1:
-			return s.start
-		default:
-			if _, ok := steps[1].(string); !ok {
-				return -1 // a table has no elements
-			}
-			return d.written(append(slices.Clip(w), nth{key, steps[0].(int)}), key, steps[1:])
-		}
-	}
-	switch {
-	case head >= 0:
-		return d.stmts[head].start
-	case first >= 0:
-		return d.stmts[first].start
-	}
-	return -1
-}
-
-// written is the byte at which the value s, itself written at at, writes what
-// keys and then steps name inside it, -1 for none: a key of an inline table at
-// its text, a table dotted keys make at the first of them, an element where it
-// starts
-func (s *shape) written(at int, keys Key, steps []any) int {
-	for {
-		for len(steps) > 0 {
-			k, ok := steps[0].(string)
-			if !ok {
-				break
-			}
-			keys, steps = append(keys, k), steps[1:]
-		}
-		switch {
-		case len(keys) > 0:
-			if s.open != '{' {
-				return -1
-			}
-			first, in := -1, -1 // the first part under keys, and the part keys is or is inside
-			for i := range s.parts {
-				if p := &s.parts[i]; keys.under(p.key) {
-					in = i
-					break
-				} else if first < 0 && p.key.under(keys) {
-					first = p.from
-				}
-			}
-			switch {
-			case in >= 0:
-				p := &s.parts[in]
-				s, at, keys = &p.value, p.from, keys[len(p.key):]
-			case len(steps) > 0:
-				return -1
-			default:
-				return first
-			}
-		case len(steps) > 0:
-			i, ok := steps[0].(int)
-			if !ok || s.open != '[' || i < 0 || i >= len(s.parts) {
-				return -1
-			}
-			s, at, steps = &s.parts[i].value, s.parts[i].from, steps[1:]
-		default:
-			return at
-		}
-	}
-}
+// Line is the line on which the document writes what path names, as the
+// function Line reads it from the document's bytes
+func (d *Document) Line(path ...any) int { return Line(d.data, path...) }
 
 // inline reports a key's value is an inline table or an array
 func (d *Document) inline(s statement) bool {
@@ -1026,7 +911,7 @@ func (p *part) after() int { return max(p.comma+1, p.to) }
 
 // shapeOf reads the shape of the value written at from
 func (d *Document) shapeOf(from int) shape {
-	c := cursor{lx: Lexer{input: d.data, pos: from, line: 1, lean: true}}
+	c := cursor{lx: Lexer{input: d.data, pos: from, line: 1, mode: lean}}
 	c.next()
 	return c.shape()
 }
@@ -1970,7 +1855,7 @@ func (d *Document) Rename(from, to Key) (bool, error) {
 					keep(part.from, len(from)-len(rest))
 				default:
 					holder = i
-					moves = append(moves, moved{stmt: -1, key: slices.Concat(to, part.key[len(rest):]), above: [2]int{part.lead, part.from}, value: [2]int{part.value.from, part.value.to}, after: [2]int{part.after(), part.end}})
+					moves = append(moves, moved{stmt: -1, key: slices.Concat(to, part.key[len(rest):]), above: [2]int{part.lead, part.from}, value: [2]int{part.value.from, part.value.to}, after: [2]int{part.to, part.end}})
 				}
 			}
 		}
@@ -2031,7 +1916,7 @@ func (d *Document) Rename(from, to Key) (bool, error) {
 // was: its value, and what goes with it above its key and after its value. A
 // statement's are its lines, and its run's comments where the run goes whole;
 // stmt is -1 for a key of an inline table, whose are the lines above it and
-// its line's end.
+// all from its value to its line's end, its comma wherever that stands.
 type moved struct {
 	stmt                int
 	key                 Key
@@ -2040,7 +1925,7 @@ type moved struct {
 
 // commentsIn gives each the comments of data[r[0]:r[1]], which starts between tokens
 func commentsIn(data []byte, r [2]int, each func(at int, text []byte)) {
-	lx := Lexer{input: data[:r[1]], pos: r[0], line: 1, lean: true}
+	lx := Lexer{input: data[:r[1]], pos: r[0], line: 1, mode: bare}
 	var t Token
 	for lx.scan(&t); t.Type != TokenEOF; lx.scan(&t) {
 		if t.Type == TokenComment {
@@ -2128,7 +2013,7 @@ func (s *shape) reach(key Key) (*shape, Key) {
 // keySpan is the bytes of parts a through b of the dotted key written at at, a
 // header's past its brackets
 func (d *Document) keySpan(at, a, b int) (span [2]int) {
-	c := cursor{lx: Lexer{input: d.data, pos: at, line: 1, lean: true}}
+	c := cursor{lx: Lexer{input: d.data, pos: at, line: 1, mode: bare}}
 	for c.next(); c.t.Type == TokenLBracket; c.next() {
 	}
 	for n := 0; ; n++ {

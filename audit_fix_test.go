@@ -1,13 +1,16 @@
 package toml
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestDecode_NumericOverflow(t *testing.T) {
@@ -251,9 +254,68 @@ func TestLexer_ControlCharactersOutsideStrings(t *testing.T) {
 			t.Errorf("%q accepted", doc)
 		}
 	}
+	if tok := NewLexer([]byte("# hidden\rb = 2\n")).NextToken(); tok.Type != TokenError || tok.Literal != `control character '\r' in comment` {
+		t.Errorf("a CR in a comment lexes as %v", tok)
+	}
 	m, err := NewParser([]byte("a = 1 # c\t\r\n[t] # d\r\nb = 2\r\n")).Parse()
 	if err != nil || m["a"] != int64(1) {
 		t.Fatalf("CRLF document: %v %v", m, err)
+	}
+}
+
+// TestTokenColIsWhereItStarts: a token of every kind has the column of its
+// first byte, in runes from 0 and past a byte order mark, whatever it holds,
+// on a first line or a later one of a value and however lines end; its line
+// is the one its End stands on, a newline's the one it opens.
+func TestTokenColIsWhereItStarts(t *testing.T) {
+	doc := "# c é\n" +
+		"[t.\"q é\"] # h\n" +
+		"k = [ 1, -2.5e3,\n" +
+		"\t{ a.b = true, s = \"é\\t\\\"\" }, # é\n" +
+		"  \"x\" ]\n" +
+		"é = 0x\n" +
+		"s = \"a\x01\" # \x7f\n" +
+		"e = \"é\\q # \\"
+	cols := map[int][]int{ // by line, each token's column, the newline's last
+		2: {0, 1, 2, 3, 8, 10, 13},
+		4: {1, 3, 4, 5, 7, 9, 13, 15, 17, 19, 27, 28, 30, 33},
+	}
+	for name, data := range map[string][]byte{
+		"LF":            []byte(doc),
+		"CRLF":          []byte(strings.ReplaceAll(doc, "\n", "\r\n")),
+		"mark and CRLF": append([]byte("\ufeff"), strings.ReplaceAll(doc, "\n", "\r\n")...),
+	} {
+		seen, got := map[TokenType]bool{}, map[int][]int{}
+		lx := NewLexer(data)
+		for tok := lx.NextToken(); ; tok = lx.NextToken() {
+			from := bytes.LastIndexByte(data[:tok.Pos], '\n') + 1
+			if from == 0 {
+				from = len(data) - len(bytes.TrimPrefix(data, bom))
+			}
+			line, col := bytes.Count(data[:tok.End], []byte("\n"))+1, utf8.RuneCount(data[from:tok.Pos])
+			if tok.Line != line || tok.Col != col {
+				t.Errorf("%s: %v at byte %d is on line %d, column %d, not %d, %d", name, tok, tok.Pos, tok.Line, tok.Col, line, col)
+			}
+			seen[tok.Type] = true
+			at := bytes.Count(data[:tok.Pos], []byte("\n")) + 1
+			got[at] = append(got[at], tok.Col)
+			if tok.Type == TokenEOF {
+				break
+			}
+		}
+		for typ := TokenError; typ <= TokenNewline; typ++ {
+			if !seen[typ] {
+				t.Errorf("%s: no token of type %d was read", name, typ)
+			}
+		}
+		for line, want := range cols {
+			if name != "LF" {
+				want = append(slices.Clone(want[:len(want)-1]), want[len(want)-1]+1) // past the CR
+			}
+			if !slices.Equal(got[line], want) {
+				t.Errorf("%s: the tokens of line %d are at columns %v, want %v", name, line, got[line], want)
+			}
+		}
 	}
 }
 

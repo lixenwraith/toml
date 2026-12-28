@@ -3,6 +3,7 @@ package toml
 import (
 	"bytes"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -19,13 +20,37 @@ func FuzzParse(f *testing.F) {
 		"e = \"\\e\\x41\"\r\n# c\r\n[[a]]\r\n",
 		"a = 1 # \x1b[8m\nb = 2",
 		"[ [a] ]\nk =\r1",
+		"a = 1\n\"\\u0031\" = 2",
+		"[a]\nb = 1\n[a]\nb = 99999999999999999999",
 	} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		p := NewParser(data)
-		_, _ = p.Parse() // property: no panic, no hang
+		_, err := p.Parse() // property: no panic, no hang
+		// Line reads the same text and holds no table: the first key has a line
+		// where Parse takes the text, and none where it refuses more than keys
+		// that collide
+		lx := NewLexer(data)
+		tok := lx.NextToken()
+		for tok.Type == TokenNewline || tok.Type == TokenComment || tok.Type == TokenLBracket {
+			tok = lx.NextToken()
+		}
+		if tok.Type != TokenIdent && tok.Type != TokenString {
+			return
+		}
+		if n := Line(data, tok.Literal); (n > 0) != (err == nil) && !collides(err) {
+			t.Fatalf("%s is on line %d of a text that parses: %v", brief(tok.Literal), n, err)
+		}
 	})
+}
+
+// collides reports Parse refused what a document's keys make of one another,
+// which a reader of its text alone does not find
+func collides(err error) bool {
+	return err != nil && slices.ContainsFunc([]string{
+		"duplicate key", "key path conflict", "key conflict", "cannot extend inline table", "intermediate key", "document exceeds",
+	}, func(s string) bool { return strings.HasPrefix(err.Error(), s) })
 }
 
 // normalize collapses the parser's dual slice representations

@@ -47,7 +47,7 @@ const maxValueDepth = 1000
 const DefaultMaxTables = 1 << 16
 
 func NewParser(input []byte) *Parser {
-	p := &Parser{lexer: Lexer{input: input, line: 1, lean: true}, root: make(map[string]any)}
+	p := &Parser{lexer: Lexer{input: input, line: 1, mode: lean}, root: make(map[string]any)}
 	p.current = p.root
 	p.nextToken()
 	return p
@@ -559,5 +559,300 @@ func numericKey(s string) bool {
 			return false
 		}
 	}
+	return true
+}
+
+// Line is the 1-based line on which data writes what path names, a step a key,
+// a string, or an index, an int: a key at its own text, a table at its header,
+// else at the first statement that makes it, an element where it starts. It is
+// 0 where data writes none or Parse refuses a token or a statement's form. It
+// holds no table: what Parse refuses of the tables keys make is read as written.
+func Line(data []byte, path ...any) int {
+	for i, step := range path {
+		if n, index := step.(int); index && n >= 0 && i > 0 {
+			continue
+		}
+		if _, key := step.(string); !key {
+			return 0
+		}
+	}
+	if len(path) == 0 || !utf8.Valid(data) {
+		return 0
+	}
+	// The path goes to each method and is no field: beside the lexer it would be
+	// taken to leak, and a caller's steps would move to the heap
+	f := finder{lx: Lexer{input: data, line: 1, mode: bare}, at: keysEnd(path, 0)}
+	for f.next(); f.t.Type != TokenEOF; {
+		if f.t.Type == TokenNewline {
+			f.next()
+		} else if !f.top(path) || f.t.Type != TokenNewline && f.t.Type != TokenEOF {
+			return 0
+		}
+	}
+	return f.line
+}
+
+// finder reads a document's tokens once for the line that writes what a path
+// names. Statements are held to the path's keys before at, its end or the index
+// of a table of an array under headers: passed counts that array's headers, and
+// the one the index names moves at on. line is the answer so far; once done, or
+// at the header of the table itself, no statement changes it.
+type finder struct {
+	lx         Lexer
+	t          Token
+	at, passed int
+	line       int
+	head, done bool
+	// Where the keys of the header last read end among the path's, which a key
+	// under it goes on from: -1 for a header neither on the path nor under it
+	scope int
+}
+
+func (f *finder) next() {
+	for f.lx.scan(&f.t); f.t.Type == TokenComment; f.lx.scan(&f.t) {
+	}
+}
+
+// keysEnd is where the keys of path from i on end: an index, or path's end
+func keysEnd(path []any, i int) int {
+	for i < len(path) {
+		if _, key := path[i].(string); !key {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// top reads what stands at a document's top level: a header, or a key and
+// its value
+func (f *finder) top(path []any) bool {
+	line := f.t.Line
+	if f.t.Type != TokenLBracket {
+		j, whole, ok := f.key(path, f.scope, f.at, f.scope >= 0 && !f.done)
+		if !ok || f.t.Type != TokenEqual {
+			return false
+		}
+		f.next()
+		rest := -1
+		switch last := f.at == len(path); {
+		case f.done:
+		case whole: // the key is path's, or path goes on inside its value
+			if f.done = true; last && j == f.at {
+				f.line = line
+			} else {
+				rest = j
+			}
+		case last && j == f.at && f.line == 0:
+			f.line = line
+		}
+		return f.value(path, rest, 1)
+	}
+	array := f.lx.byteAt(f.t.End) == '['
+	if array {
+		f.next()
+	}
+	f.next()
+	j, whole, ok := f.key(path, 0, f.at, !f.done)
+	if array && ok {
+		ok = f.t.Type == TokenRBracket && f.lx.byteAt(f.t.End) == ']'
+		f.next()
+	}
+	if !ok || f.t.Type != TokenRBracket {
+		return false
+	}
+	f.next()
+	if f.scope = j; !whole && j < f.at {
+		f.scope = -1
+	}
+	switch last := f.at == len(path); {
+	case f.done:
+	case array && whole && j < f.at:
+		// An array of tables path goes through: the next table of one an index
+		// chose, where that table's statements end, or one no index chose
+		f.done = true
+	case j < f.at:
+	case last && whole && !array && !f.head:
+		f.line, f.head = line, true
+	case last && f.line == 0:
+		f.line = line
+	case last || !whole || !array:
+	case f.passed < path[j].(int):
+		f.passed++
+	case j+1 == len(path):
+		f.line, f.done = line, true
+	default:
+		f.at, f.passed = keysEnd(path, j+1), 0
+	}
+	return true
+}
+
+// key reads a dotted key and reports it is one. While on, each part is held to
+// the next of path's keys from j, short of to and past the index of a table
+// whose header was read: it gives where they end, and whether every part was
+// one of them.
+func (f *finder) key(path []any, j, to int, on bool) (at int, whole, ok bool) {
+	for n := 0; n < maxValueDepth; n++ {
+		if f.t.Type != TokenIdent && (f.t.Type != TokenString || f.numeric()) {
+			break
+		}
+		if on && j < to {
+			if _, index := path[j].(int); index {
+				j++
+			}
+		}
+		if on = on && j < to && f.spells(path[j].(string)); on {
+			j++
+		}
+		if f.next(); f.t.Type != TokenDot {
+			return j, on, true
+		}
+		f.next()
+	}
+	return j, false, false
+}
+
+// spells reports the key at the token reads as s. A bare lexer gives it no
+// Literal where it reads as its source, a string's inside its quotes.
+func (f *finder) spells(s string) bool {
+	if f.t.Literal != "" {
+		return f.t.Literal == s
+	}
+	if f.t.Type == TokenString {
+		return string(f.lx.input[f.t.Pos+1:f.t.End-1]) == s
+	}
+	return string(f.lx.input[f.t.Pos:f.t.End]) == s
+}
+
+// numeric reports the string at the token reads as a number, no key to Parse
+func (f *finder) numeric() bool {
+	if f.t.Literal != "" {
+		return numericKey(f.t.Literal)
+	}
+	i, end := f.t.Pos+1, f.t.End-1
+	if c := f.lx.input[i]; c == '+' || c == '-' {
+		i++
+	}
+	return i < end && f.lx.digits(i) == end
+}
+
+// value reads a value. Unless rest is -1, what path names from that step on
+// is inside it.
+func (f *finder) value(path []any, rest, depth int) bool {
+	if depth > maxValueDepth {
+		return false
+	}
+	lit := f.lx.input[f.t.Pos:f.t.End]
+	switch f.t.Type {
+	case TokenLBracket:
+		return f.array(path, rest, depth)
+	case TokenLBrace:
+		return f.table(path, rest, depth)
+	case TokenInteger:
+		if _, err := parseInteger(lit); err != nil {
+			return false
+		}
+	case TokenFloat:
+		if _, err := strconv.ParseFloat(string(lit), 64); err != nil {
+			return false
+		}
+	case TokenString, TokenBool:
+	default:
+		return false
+	}
+	f.next()
+	return true
+}
+
+// array reads an array: the element path's index at rest names is at its
+// own start, and holds what path names past it
+func (f *finder) array(path []any, rest, depth int) bool {
+	want := -1
+	if rest >= 0 {
+		if i, index := path[rest].(int); index {
+			want = i
+		}
+	}
+	f.next()
+	for n := 0; ; n++ {
+		for f.t.Type == TokenNewline {
+			f.next()
+		}
+		if f.t.Type == TokenRBracket {
+			break
+		}
+		in := -1
+		if n == want {
+			if in = rest + 1; in == len(path) {
+				f.line, in = f.t.Line, -1
+			}
+		}
+		if !f.value(path, in, depth+1) {
+			return false
+		}
+		for f.t.Type == TokenNewline {
+			f.next()
+		}
+		if f.t.Type == TokenComma {
+			f.next()
+		} else if f.t.Type != TokenRBracket {
+			return false
+		}
+	}
+	f.next()
+	return true
+}
+
+// table reads an inline table as top reads the keys under a header: the
+// first key that is path's from rest, or their start, holds what path names,
+// and a table its dotted keys make is at the first of them
+func (f *finder) table(path []any, rest, depth int) bool {
+	to := -1 // where path's keys from rest end, -1 once none is to find here
+	if rest >= 0 {
+		to = keysEnd(path, rest)
+	}
+	first := 0
+	f.next()
+	for {
+		for f.t.Type == TokenNewline {
+			f.next()
+		}
+		if f.t.Type == TokenRBrace {
+			break
+		}
+		line := f.t.Line
+		j, whole, ok := f.key(path, rest, to, to >= 0)
+		if !ok || f.t.Type != TokenEqual {
+			return false
+		}
+		f.next()
+		in := -1
+		switch {
+		case to < 0:
+		case whole:
+			if to = -1; j == len(path) {
+				f.line = line
+			} else {
+				in = j
+			}
+		case j == to && first == 0:
+			first = line
+		}
+		if !f.value(path, in, depth+1) {
+			return false
+		}
+		for f.t.Type == TokenNewline {
+			f.next()
+		}
+		if f.t.Type == TokenComma {
+			f.next()
+		} else if f.t.Type != TokenRBrace {
+			return false
+		}
+	}
+	if to == len(path) {
+		f.line = first
+	}
+	f.next()
 	return true
 }
