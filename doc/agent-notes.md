@@ -52,7 +52,8 @@ instead.
 - The tests call unexported names (`statement.path()`, `d.stmts`, `d.inline`,
   `d.foot`, `same`, `with`, `value`, `bom`, `Key.under`), and FuzzDocument keeps
   `c.stmts` and `c.Tree()` across an edit: an edit makes a new Document's
-  slices and never rewrites the old ones.
+  slices and never rewrites the old ones. `Rename` reads the document as it
+  was, its statements and bytes, after its own edits.
 - A decode into a map destination names whichever fault the map ranges to
   first, so two runs of one binary disagree: compare such errors as sets.
 - `Delete` matches a key by its spelling, so a key holding a byte that is no
@@ -63,3 +64,20 @@ instead.
   mutated documents, and every result, error text and edited byte must agree.
 - Keys and strings are cut from buffers of up to 1 KB (`chunk` in lexer.go), so
   a string kept from a tree that is dropped keeps its neighbors' bytes too.
+- A statement's path leaves out the index of an array of tables, so one path
+  names a key of every table of the array, which `Delete` relies on. Code that
+  must name one value narrows the statements with `span`, as `Line` does, or
+  asks the tree first, as `Rename` does: `lookup` walks tables alone.
+- A dotted key respelled where it stands cannot name a place inside a value
+  written inline: it is a `duplicate key` beside the table's own key, or
+  `cannot extend inline table`. `Rename` moves such a key into the value.
+- A key that leaves an inline table takes the lines above it and its line's
+  end, unless it shares that line: `emit` hands them to the part beside it.
+  `Rename` asks no rule which: it counts the value's comments before and after
+  the delete, less those inside a value that moves, and carries the difference.
+- FuzzDocument takes an error from a rename only where the tree cannot hold it
+  or a header would go inside an inline value. While it let every rename into an
+  inline table fail, the fault above went unseen. Mutated bytes seldom build
+  such layouts: write generated documents (dotted keys under headers, inline
+  tables in inline tables) to `testdata/fuzz/FuzzDocument` for a run, and try
+  every key against every name.

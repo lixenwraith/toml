@@ -96,6 +96,8 @@ removed, err := doc.Delete(toml.Key{"play", "effects"})
 own := doc.Comments(toml.Key{"pattern"})   // the comments above each [[pattern]]
 err = doc.Set(toml.Key{"play", "sfx"}, false)
 added, err := doc.Fill(shipped)             // keys a newer template sets, with their comments
+renamed, err := doc.Rename(toml.Key{"play", "sfx"}, toml.Key{"audio", "effects"})
+line := doc.Line("pattern", 1, "name")      // the line that writes it, 0 for none
 data = doc.Bytes()
 ```
 
@@ -181,6 +183,42 @@ split at the widest gap.
   (its own, or an array of tables) stays the file's; the template's arrays of
   tables are left out. The edit is one splice and one parse, and one more of each
   where an inline table gains a key, linear in both.
+- `Rename` gives a key another name and keeps its value as written, with its
+  comments: a key, a table under headers or dotted keys, an array of tables, or
+  a key of an inline table. It reports whether the document set the key.
+  - A key renamed in its table changes its own text alone, and a table each
+    header and dotted key at or under it, where they stand: `[old]` and
+    `[old.sub]` become `[new.t]` and `[new.t.sub]`. So does a key of an inline
+    table whose new name is written in that table. Only the parts of a key
+    that differ are written again.
+  - A key that changes tables moves. It goes as `Delete` takes it, its table
+    staying as `Delete` leaves one, and comes where `Set` adds a key the document
+    lacks, as it was written. A key of a renamed table moves so too where it
+    cannot stay: a dotted key under a header that is not the new name's, and any
+    key when the new name is inside a table written inline.
+  - A move loses no comment. What `Delete` takes with the key comes with it: the
+    comments that are its own, and where its run goes whole the run's, above and
+    below, in their order and a blank line apart as they were. Into a table
+    written inline the value goes alone, as its last key, and those comments
+    become lines above the statement that writes the table; out of one the key
+    becomes a statement under the comments the table dropped with it.
+  - It refuses, the document unchanged: a new name the document sets; one under
+    a value that is no table, an array of tables among them; a key under the
+    other; a part toml cannot write; and a header at or under the key when the
+    new name is inside a table written inline, where no header can go. A key
+    under an array has no `Key` to name it, and renames nothing.
+  - What stays where it stands is one parse; a move is one for the delete and
+    one for each key moved.
+- `Line` gives the 1-based line on which the document writes what a path names,
+  0 where it writes no such thing. A step is a key, a string, or an int, the
+  index of an array's element or of a table of an array of tables, as
+  `macro.Error.Path` spells a place: `Line("strip", "left", 1, "every")`,
+  `Line(fault.Path...)`. A key is at its own text, as a statement, under a
+  header or inside an inline table; a table at its header, else at the first
+  statement that makes it; an element where it starts, a table of an array of
+  tables at its `[[header]]`. No position is kept for it: it counts the lines
+  above a statement and reads the one value a path goes inside again, which
+  suits an error's text and not a loop.
 - `Unmapped` names the keys no field of the destination takes, matched as `Decode`
   matches them (tags, then field names; unexported and `-` fields take nothing),
   each once and sorted. A map or interface destination takes every key under it;
