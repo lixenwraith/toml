@@ -28,13 +28,17 @@ func Decode(data any, v any) error {
 		return fmt.Errorf("target must be a non-nil pointer")
 	}
 
-	// Stage changes; pointer, map and slice branches allocate before writing.
-	next := reflect.New(val.Elem().Type()).Elem()
-	next.Set(val.Elem())
+	dst := val.Elem()
+	if dst.Kind() != reflect.Struct {
+		return decodeValue(data, dst) // set once, when all of it is read
+	}
+	// A struct is set a field at a time: on a copy, so an error leaves v unchanged
+	next := reflect.New(dst.Type()).Elem()
+	next.Set(dst)
 	if err := decodeValue(data, next); err != nil {
 		return err
 	}
-	val.Elem().Set(next)
+	dst.Set(next)
 	return nil
 }
 
@@ -223,10 +227,51 @@ func decodeAt(data any, val reflect.Value, depth int) error {
 	return nil
 }
 
+// direct fills a field of the containers a settings file mostly holds, a
+// []string or a map[string]string, without reflecting on each element. It
+// reports false for any other, and for a value decodeAt has an error to word.
+func direct(data any, val reflect.Value, depth int) bool {
+	if depth >= maxValueDepth || !val.CanAddr() || !val.CanInterface() {
+		return false
+	}
+	switch dst := val.Addr().Interface().(type) {
+	case *[]string:
+		src, ok := data.([]any)
+		if !ok {
+			return false
+		}
+		out := make([]string, len(src))
+		for i, e := range src {
+			if out[i], ok = e.(string); !ok && e != nil {
+				return false
+			}
+		}
+		*dst = out
+		return true
+	case *map[string]string:
+		src, ok := data.(map[string]any)
+		if !ok {
+			return false
+		}
+		out := make(map[string]string, len(src))
+		for k, e := range src {
+			if out[k], ok = e.(string); !ok && e != nil {
+				return false
+			}
+		}
+		*dst = out
+		return true
+	}
+	return false
+}
+
 func decodeStruct(data map[string]any, val reflect.Value, depth int) error {
 	for _, f := range fieldsOf(val.Type()) {
 		// Look up in data map (case sensitive)
 		if vData, ok := data[f.key]; ok {
+			if f.direct && direct(vData, val.Field(f.index), depth+1) {
+				continue
+			}
 			if err := decodeAt(vData, val.Field(f.index), depth+1); err != nil {
 				return atPath(keySegment(f.key), err)
 			}
@@ -241,6 +286,7 @@ type field struct {
 	key       string // the tag's name, else the Go name
 	typ       reflect.Type
 	omitempty bool
+	direct    bool // a []string or a map[string]string, which direct fills
 }
 
 var fieldCache sync.Map // reflect.Type -> []field
@@ -259,6 +305,7 @@ func fieldsOf(t reflect.Type) []field {
 			continue
 		}
 		x := field{index: i, key: cmp.Or(name, f.Name), typ: f.Type}
+		x.direct = f.Type == reflect.TypeFor[[]string]() || f.Type == reflect.TypeFor[map[string]string]()
 		for o := range strings.SplitSeq(opts, ",") {
 			x.omitempty = x.omitempty || o == "omitempty"
 		}

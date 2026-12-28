@@ -84,6 +84,32 @@ type benchScenario struct {
 	States map[string]benchState `toml:"states"`
 }
 
+// benchPlay is benchSettings as a program reads it
+type benchPlay struct {
+	Paths struct {
+		Root    string `toml:"root"`
+		Log     string `toml:"log"`
+		Journal string `toml:"journal"`
+		Music   string `toml:"music"`
+	} `toml:"paths"`
+	Audio struct {
+		BufferMs int `toml:"buffer_ms"`
+	} `toml:"audio"`
+	Presentation struct {
+		Window    bool `toml:"window"`
+		Maximized bool `toml:"maximized"`
+		Cell      int  `toml:"cell"`
+	} `toml:"presentation"`
+	Play struct {
+		Sfx       bool    `toml:"sfx"`
+		Music     bool    `toml:"music"`
+		SfxVolume float64 `toml:"sfx_volume"`
+		AutoFire  string  `toml:"auto_fire"`
+		Mouse     bool    `toml:"mouse"`
+		Hud       bool    `toml:"hud"`
+	} `toml:"play"`
+}
+
 type benchEvent struct {
 	Entity  int64  `toml:"entity"`
 	X       int    `toml:"x"`
@@ -124,6 +150,19 @@ func BenchmarkPayload(b *testing.B) {
 		}
 		var ev benchEvent
 		if err := Decode(tree["_p"], &ev); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkUnmarshal is a settings file from text to its typed struct
+func BenchmarkUnmarshal(b *testing.B) {
+	data := []byte(benchSettings)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		var s benchPlay
+		if err := Unmarshal(data, &s); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -175,5 +214,42 @@ func BenchmarkParseDocument(b *testing.B) {
 		if _, err := ParseDocument(data); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkEdit is one edit of each kind on a copy of a parsed settings file,
+// each with the parse that makes its result the document
+func BenchmarkEdit(b *testing.B) {
+	doc, err := ParseDocument([]byte(benchSettings))
+	if err != nil {
+		b.Fatal(err)
+	}
+	newer, err := ParseDocument([]byte(benchSettings + "\n[network]\n# Seconds a peer may stay silent.\ntimeout = 30\n"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		edit func(d *Document) error
+	}{
+		{"Set", func(d *Document) error { return d.Set(Key{"audio", "buffer_ms"}, 80) }},
+		{"Delete", func(d *Document) error {
+			_, err := d.Delete(Key{"play", "hud"}, Key{"presentation"})
+			return err
+		}},
+		{"Fill", func(d *Document) error {
+			_, err := d.Fill(newer)
+			return err
+		}},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				d := *doc
+				if err := c.edit(&d); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
