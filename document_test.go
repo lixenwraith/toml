@@ -531,7 +531,8 @@ func TestDeleteTakesManyKeysInOneEdit(t *testing.T) {
 }
 
 // TestAByteOrderMarkIsReadPast: a mark that opens the input is no part of it, for a
-// parse and a format alike, and a Document leaves it out; one further in is refused.
+// parse and a format alike, and a Document leaves it out; one further in, a
+// second at the start too, each refuses in Parse's words and has no line.
 func TestAByteOrderMarkIsReadPast(t *testing.T) {
 	marked := append(slices.Clone(bom), "a = 1 # one\n"...)
 	if tree, err := NewParser(marked).Parse(); err != nil || tree["a"] != int64(1) {
@@ -547,8 +548,13 @@ func TestAByteOrderMarkIsReadPast(t *testing.T) {
 	if err := d.Set(Key{"b"}, 2); err != nil || string(d.Bytes()) != "a = 1 # one\nb = 2\n" {
 		t.Errorf("edited: %q, %v", d.Bytes(), err)
 	}
-	if _, err := NewParser(append([]byte("a = 1\n"), bom...)).Parse(); err == nil {
-		t.Error("a mark inside the input was read")
+	for _, data := range [][]byte{append([]byte("a = 1\n"), bom...), append(slices.Clone(bom), marked...)} {
+		_, err := NewParser(data).Parse()
+		_, derr := ParseDocument(data)
+		_, ferr := Format(data)
+		if err == nil || fmt.Sprint(derr) != err.Error() || fmt.Sprint(ferr) != err.Error() || Line(data, "a") != 0 {
+			t.Errorf("a mark inside %q: Parse says %v, ParseDocument %v, Format %v, and a is on line %d", data, err, derr, ferr, Line(data, "a"))
+		}
 	}
 }
 
@@ -1143,13 +1149,11 @@ func TestRenameRefusesWhatItCannotName(t *testing.T) {
 	}
 }
 
-// FuzzDocument: a document that parses keeps its bytes. Deleting a key it sets
-// leaves a shorter document without it, of lines it had where no inline table
-// held the key; a set that is taken reads as set, a new key keeping every line.
-// Inside a value a key deletes and sets alone, and a value set to what it reads
-// changes no byte. A fill keeps each value and reads what it adds as its source.
-// A path has a line exactly where the tree holds it, and a rename moves one value
-// and keeps every comment.
+// FuzzDocument: ParseDocument takes what Parse takes, in its words, and keeps the
+// bytes. A key deleted is gone, a set that is taken reads as set, inside a value
+// too, and a value set to what it reads changes no byte; lines stay but where an
+// inline table held the key. A fill keeps each value, a path has a line exactly
+// where the tree holds it, and a rename moves one value and keeps every comment.
 func FuzzDocument(f *testing.F) {
 	for _, s := range []string{
 		settingsDoc,
@@ -1161,11 +1165,15 @@ func FuzzDocument(f *testing.F) {
 		"m = { a.b = 1, a.c = [ { d = 1 }, 2 ], e = { } } # m\nl = [\n  1, # one\n  { k = [] }\n  , 3 ]\n",
 		"[[r]]\nm = { a = 1 }\n[r.s]\nx = 1\n[[r.t]]\ny = 1\n[o]\n[[r]]\nm.a = 2\n# end\n",
 		"# a\na.b = 1 # b\n\n[p]\n# c\na.c = [\n  2, # two\n]\nq = { a.d = 3, \"e f\" = { g = 0x4 } }\n[p.a.h]\ni = 5\n\n# end\n",
+		"\ufeff\ufeffa = 1\n",
 	} {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		d, err := ParseDocument(data)
+		if _, perr := NewParser(data).Parse(); fmt.Sprint(err) != fmt.Sprint(perr) {
+			t.Fatalf("ParseDocument says %v where Parse says %v", err, perr)
+		}
 		if err != nil {
 			return
 		}

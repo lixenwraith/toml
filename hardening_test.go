@@ -105,7 +105,7 @@ func TestParseBoundariesAndSyntax(t *testing.T) {
 	if err != nil || m["min"] != int64(math.MinInt64) || m["max"] != int64(math.MaxInt64) {
 		t.Fatalf("%#v %v", m, err)
 	}
-	for _, s := range []string{"x=9223372036854775808", "x=1 y=2", "[x] y=2", "x=[1\n2]", "x={a=1\nb=2}", "x=\"\x00\"", "x=\"\xff\"", "[" + strings.Repeat("a.", 1100) + "b]"} {
+	for _, s := range []string{"x=9223372036854775808", "x=1 y=2", "[x] y=2", "x=[1\n2]", "x={a=1\nb=2}", "x=\"\x00\"", "x=\"\xff\"", "[" + strings.Repeat("a.", 1100) + "b]", "\ufeff\ufeffx=1"} {
 		if _, err := NewParser([]byte(s)).Parse(); err == nil {
 			t.Errorf("accepted invalid input %q", s)
 		}

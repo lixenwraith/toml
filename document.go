@@ -93,7 +93,11 @@ func (s statement) pathIn(buf Key) Key {
 // ParseDocument parses data as Parse does and keeps it for editing, less a byte
 // order mark that opens it; an edit writes a new slice, never into data
 func ParseDocument(data []byte) (*Document, error) {
-	return readDocument(bytes.TrimPrefix(data, bom))
+	text := bytes.TrimPrefix(data, bom)
+	if bytes.HasPrefix(text, bom) { // the parser reads past one mark, and meets a second as Parse does
+		text = data
+	}
+	return readDocument(text)
 }
 
 // readDocument parses data into a Document, its statements kept as the parser
