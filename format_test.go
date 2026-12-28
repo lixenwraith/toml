@@ -121,6 +121,25 @@ func TestFormatRefusesWhatItCannotKeep(t *testing.T) {
 	formats(t, Formatter{}, "s = \"a\u202eb\"\n\"k\u2066\" = \"\\\u202e\"\n", "s = \"a\\u202Eb\"\n\"k\\u2066\" = \"\\\\\\u202E\"\n")
 }
 
+// CheckComments refuses the comments Format refuses, in Format's words, and
+// passes every document Format takes
+func TestCheckCommentsRefusesAsFormat(t *testing.T) {
+	for _, doc := range []string{
+		"a = 1 # \u202e reversed\n",
+		"# \u2066isolate\na = 1\n",
+		"a = [\n  1, # next\u2028line\n]\n",
+		"# plain\r\na = 1 # é\n",
+		"s = \"a\u202eb\" # in a string\n\"k\u2066\" = 1\n",
+		"",
+	} {
+		_, want := Format([]byte(doc))
+		got := CheckComments([]byte(doc))
+		if (got == nil) != (want == nil) || got != nil && got.Error() != want.Error() {
+			t.Errorf("comments of %q: %v, format: %v", doc, got, want)
+		}
+	}
+}
+
 // FuzzFormat: whatever Parse takes Format writes, unless a comment holds a rune
 // that can hide text, with every option: the result reads as the document does,
 // formats to itself, keeps every comment once and has no CR or trailing blank.
@@ -146,7 +165,7 @@ func FuzzFormat(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		tree, err := NewParser(data).Parse()
-		if err != nil || hiddenInComments(data) != nil {
+		if err != nil || CheckComments(data) != nil {
 			return
 		}
 		for _, fm := range []Formatter{{}, {Indent: "  ", IndentTables: true, Align: true}} {

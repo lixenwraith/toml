@@ -44,7 +44,7 @@ func (f Formatter) Format(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := hiddenInComments(data); err != nil {
+	if err := CheckComments(data); err != nil {
 		return nil, err
 	}
 	tree := d.tree
@@ -67,9 +67,11 @@ func hides(r rune) bool {
 	return r >= 0x202A && r <= 0x202E || r >= 0x2066 && r <= 0x2069 || r == 0x85 || r == 0x2028 || r == 0x2029
 }
 
-// hiddenInComments refuses a comment holding a rune hides reports; a comment has
-// no escape to write it as
-func hiddenInComments(data []byte) error {
+// CheckComments refuses a comment holding a rune that can hide text, as Format
+// does and in its words: a comment has no escape to write one as. It reads the
+// comments alone, of a document that parses, so a caller that keeps the text
+// as it is need not format it to ask.
+func CheckComments(data []byte) error {
 	lx := Lexer{input: data, line: 1, lean: true}
 	var t Token
 	for lx.scan(&t); t.Type != TokenEOF; lx.scan(&t) {

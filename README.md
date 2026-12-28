@@ -226,7 +226,9 @@ holding a bidirectional embedding, override or isolate (U+202A to U+202E, U+2066
 to U+2069) or a line break other than LF (U+0085, U+2028, U+2029): such a rune
 can show a reader text other than what parses, and a comment has no escape for
 it. In a string or quoted key it is written as its `\u` escape. A result that
-would not parse to the same values is refused.
+would not parse to the same values is refused. `CheckComments(data)` makes the
+refusal of such a comment alone, with the same error: it reads the comments of
+a document that parses and writes nothing.
 
 `Parse`, `Unmarshal` and `Decode` never format: they skip a comment without
 reading its text.
