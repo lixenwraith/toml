@@ -308,29 +308,29 @@ func (l *Lexer) skipWhitespace() {
 // readComment refuses control characters but tab, as TOML does: an ESC or a
 // lone CR in a comment can hide the key after it from a reader.
 func (l *Lexer) readComment(t *Token) {
-	l.advance() // '#'
-	start := l.pos
-	for l.pos < len(l.input) {
-		c := l.input[l.pos]
-		if c == '\n' || c == '\r' && l.byteAt(l.pos+1) == '\n' {
+	start := l.pos + 1 // past its #
+	i, bad, high := start, false, byte(0)
+	for ; i < len(l.input); i++ {
+		c := l.input[i]
+		if c < 0x20 && c != '\t' || c == 0x7f {
+			bad = c != '\n' && (c != '\r' || l.byteAt(i+1) != '\n')
 			break
 		}
-		if c < 0x20 && c != '\t' || c == 0x7f {
-			l.set(t, TokenError, fmt.Sprintf("control character %q in comment", rune(c)))
-			return
-		}
-		w := 1
-		if c >= utf8.RuneSelf {
-			_, w = utf8.DecodeRune(l.input[l.pos:])
-		}
-		l.pos += w
-		l.col++
+		high |= c
 	}
-	if l.mode != full {
+	// A column a rune: one read past ASCII is counted again, by its runes
+	if l.col += 1 + i - start; high >= utf8.RuneSelf {
+		l.col += utf8.RuneCount(l.input[start:i]) - (i - start)
+	}
+	l.pos = i
+	switch {
+	case bad:
+		l.set(t, TokenError, fmt.Sprintf("control character %q in comment", rune(l.input[i])))
+	case l.mode != full:
 		l.set(t, TokenComment, "")
-		return
+	default:
+		l.set(t, TokenComment, string(l.input[start:i]))
 	}
-	l.set(t, TokenComment, string(l.input[start:l.pos]))
 }
 
 // readString takes a string without escapes in one allocation, the string itself

@@ -254,6 +254,9 @@ func TestLexer_ControlCharactersOutsideStrings(t *testing.T) {
 			t.Errorf("%q accepted", doc)
 		}
 	}
+	if tok := NewLexer([]byte("# hidden\rb = 2\n")).NextToken(); tok.Type != TokenError || tok.Literal != `control character '\r' in comment` {
+		t.Errorf("a CR in a comment lexes as %v", tok)
+	}
 	m, err := NewParser([]byte("a = 1 # c\t\r\n[t] # d\r\nb = 2\r\n")).Parse()
 	if err != nil || m["a"] != int64(1) {
 		t.Fatalf("CRLF document: %v %v", m, err)
