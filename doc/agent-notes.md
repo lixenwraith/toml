@@ -66,8 +66,23 @@ instead.
   a string kept from a tree that is dropped keeps its neighbors' bytes too.
 - A statement's path leaves out the index of an array of tables, so one path
   names a key of every table of the array, which `Delete` relies on. Code that
-  must name one value narrows the statements with `span`, as `Line` does, or
+  must name one value narrows the statements with `span`, as `Set` does, or
   asks the tree first, as `Rename` does: `lookup` walks tables alone.
+- `Line` reads the grammar a second time (`finder`, parser.go), with each of
+  Parse's refusals of the text: a rule added to the parser goes there too, and
+  FuzzParse fails where one is missing. What Parse refuses for the keys alone
+  is named in the test's `collides`, by the error's first words.
+- A text whose keys collide is read as written: the key that is the path's
+  decides, the first of two, and the tests hold that. A branch that would
+  choose further, clearing the line at an array of tables no index chose,
+  changes nothing a document that parses shows, and a mutant of it survives.
+- A lexer whose reader takes positions alone is `bare`: a lean one copies every
+  key and string into its words. `BenchmarkLine` allocates nothing, and a
+  change that adds a Literal shows there and in `BenchmarkFormat`.
+- What a struct holds beside a `Lexer` is taken to leak, as a token is filled
+  through a pointer: a `[]any` path kept in `finder` moved each string step of
+  a caller to the heap, 16 B a step, which no benchmark with a path built
+  ahead shows. The path is an argument of each method.
 - A dotted key respelled where it stands cannot name a place inside a value
   written inline: it is a `duplicate key` beside the table's own key, or
   `cannot extend inline table`. `Rename` moves such a key into the value.
