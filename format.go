@@ -72,7 +72,7 @@ func hides(r rune) bool {
 // comments alone, of a document that parses, so a caller that keeps the text
 // as it is need not format it to ask.
 func CheckComments(data []byte) error {
-	lx := Lexer{input: data, line: 1, lean: true}
+	lx := Lexer{input: data, line: 1, mode: bare}
 	var t Token
 	for lx.scan(&t); t.Type != TokenEOF; lx.scan(&t) {
 		if t.Type != TokenComment {

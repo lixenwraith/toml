@@ -12,14 +12,23 @@ type Lexer struct {
 	pos   int
 	line  int
 	col   int
-	// lean is a parser's lexer: a comment or number carries no Literal, the parser
-	// reading what it needs from Pos and End, so neither allocates
-	lean bool
+	// mode is which tokens carry their text as a Literal: a reader that takes it
+	// from Pos and End asks for less, and the lexer allocates none of the rest
+	mode uint8
 	// words holds the keys and strings a lean lexer has read from wordsAt on,
 	// one after another, each cut from it
 	words   *strings.Builder
 	wordsAt int
 }
+
+// A lexer's modes. A lean one, a parser's, gives a comment or a number no
+// Literal; a bare one none to a key or a string either, but for a string with
+// escapes, which reads as no part of the input.
+const (
+	full = iota
+	lean
+	bare
+)
 
 func NewLexer(input []byte) *Lexer {
 	return &Lexer{input: input, line: 1}
@@ -161,7 +170,7 @@ func (l *Lexer) readNumber(t *Token) {
 
 func (l *Lexer) number(t *Token, typ TokenType, start, col int) {
 	t.Type, t.Literal, t.Line, t.Col = typ, "", l.line, col
-	if !l.lean {
+	if l.mode == full {
 		t.Literal = string(l.input[start:l.pos])
 	}
 }
@@ -203,7 +212,10 @@ const chunk = 1 << 10
 // allocation for a run of keys and strings, where each took its own.
 func (l *Lexer) text(a, b int) string {
 	n := b - a
-	if !l.lean || n == 0 || n > chunk/4 {
+	if l.mode != lean || n == 0 || n > chunk/4 {
+		if l.mode == bare {
+			return ""
+		}
 		return string(l.input[a:b])
 	}
 	if l.words == nil || l.words.Cap()-l.words.Len() < n {
@@ -313,7 +325,7 @@ func (l *Lexer) readComment(t *Token) {
 		l.pos += w
 		l.col++
 	}
-	if l.lean {
+	if l.mode != full {
 		l.set(t, TokenComment, "")
 		return
 	}

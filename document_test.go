@@ -822,7 +822,8 @@ func TestKeyStringQuotesWhatABareKeyCannotHold(t *testing.T) {
 // TestLineIsWhereAPathIsWritten: a key is at its own text, as a statement, under a
 // header or inside an inline table; a table at its header, else at the first
 // statement that makes it; an element where it starts, a table of an array of
-// tables at its header. A path the tree does not hold has no line.
+// tables at its header. A path the tree does not hold has no line, whatever a
+// comment or a string spells, and a Document's is its bytes'.
 func TestLineIsWhereAPathIsWritten(t *testing.T) {
 	doc := `# file
 top = 1
@@ -858,8 +859,22 @@ w = {
   p.q = 1,
   p.r = 2,
 }
+
+# none = 1 [none]
+["x y"."a\u0062"] # [none]
+"k\tk" = "[none]" # "none" = 1
+n = [ "none = 1",
+  [ 1, 2 ],
+  [ 3,
+    { z = [ 4,
+      5 ] } ],
+]
+[[strip]]
+[[strip.left]]
+every = 3
 `
-	d, err := ParseDocument(append(slices.Clone(bom), strings.ReplaceAll(doc, "\n", "\r\n")...))
+	data := append(slices.Clone(bom), strings.ReplaceAll(doc, "\n", "\r\n")...)
+	d, err := ParseDocument(data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -892,6 +907,19 @@ w = {
 		{[]any{"strip", 1, "meta"}, 27},
 		{[]any{"strip", 1, "meta", "v"}, 28},
 		{[]any{"other", "strip", "x"}, 24},
+		{[]any{"x y"}, 37},
+		{[]any{"x y", "ab"}, 37},
+		{[]any{"x y", "ab", "k\tk"}, 38},
+		{[]any{"x y", "ab", "n", 0}, 39},
+		{[]any{"x y", "ab", "n", 1, 1}, 40},
+		{[]any{"x y", "ab", "n", 2}, 41},
+		{[]any{"x y", "ab", "n", 2, 1, "z"}, 42},
+		{[]any{"x y", "ab", "n", 2, 1, "z", 1}, 43},
+		{[]any{"strip", 2, "left", 0, "every"}, 47},
+		{[]any{"strip", 2, "left", 1}, 0},
+		{[]any{"x y", `a\u0062`}, 0},
+		{[]any{"x y", "ab", "n", 2, 1, "z", 2}, 0},
+		{[]any{"late"}, 0},
 		{nil, 0},
 		{[]any{"none"}, 0},
 		{[]any{"top", 0}, 0},
@@ -901,12 +929,79 @@ w = {
 		{[]any{"t", "m", "p", 0}, 0},
 		{[]any{"t", 1.5}, 0},
 		{[]any{"strip", "name"}, 0},
-		{[]any{"strip", 2}, 0},
+		{[]any{"strip", 3}, 0},
 		{[]any{"strip", 0, 0}, 0},
 		{[]any{"strip", 1, "left"}, 0},
 	} {
-		if got := d.Line(c.path...); got != c.want {
-			t.Errorf("%v is on line %d, want %d", c.path, got, c.want)
+		if got := Line(data, c.path...); got != c.want || d.Line(c.path...) != got {
+			t.Errorf("%v is on line %d, the document's %d, want %d", c.path, got, d.Line(c.path...), c.want)
+		}
+	}
+}
+
+// TestLineOfATextParseRefuses: a token or a statement's form Parse refuses,
+// anywhere in the text, leaves no path a line, and what parses at a bound has
+// one. What Parse refuses of the tables keys make is read as written: a key at
+// its own text, the first of one set twice.
+func TestLineOfATextParseRefuses(t *testing.T) {
+	nested := func(n int) string { return "v = " + strings.Repeat("[", n) + strings.Repeat("]", n) }
+	dotted := func(n int) string { return strings.Repeat("k.", n-1) + "k = 1" }
+	for _, c := range []struct {
+		doc    string
+		parses bool
+	}{
+		{"b = ", false},
+		{"b = c", false},
+		{"b = 2 c = 3", false},
+		{"[t", false},
+		{"[[t] ]", false},
+		{"[ [t]]", false},
+		{"[t]]", false},
+		{"1 = 2", false},
+		{`"-1" = 2`, false},
+		{`"\u0031" = 2`, false},
+		{`"1x" = 2`, true},
+		{"b = 9223372036854775808", false},
+		{"b = -9223372036854775808", true},
+		{"b = 1e999", false},
+		{"b = \"\xff\"", false},
+		{"b = 2 # \x1b", false},
+		{"b = 2\r ", false},
+		{"b = [1 2]", false},
+		{"b = [1,\n]", true},
+		{"b = { c = 1 d = 2 }", false},
+		{"b = { c\n= 1 }", false},
+		{"b = {\nc = 1,\n}", true},
+		{nested(maxValueDepth + 1), false},
+		{nested(maxValueDepth), true},
+		{dotted(maxValueDepth + 1), false},
+		{dotted(maxValueDepth), true},
+	} {
+		data := []byte("a = 1\n" + c.doc + "\nz = 1")
+		first, last := 0, 0
+		if c.parses {
+			first, last = 1, bytes.Count(data, []byte("\n"))+1
+		}
+		_, err := NewParser(data).Parse()
+		if a, z := Line(data, "a"), Line(data, "z"); (err == nil) != c.parses || a != first || z != last {
+			t.Errorf("%s: a and z are on lines %d and %d, and it parses: %v", brief(c.doc), a, z, err)
+		}
+	}
+	for _, c := range []struct {
+		doc  string
+		path []any
+		want int
+	}{
+		{"b = 2\nb = 3", []any{"b"}, 1},
+		{"b = { c = 1,\n c = 2 }", []any{"b", "c"}, 1},
+		{"[t]\nk = 1\n[t]\nk = 2", []any{"t", "k"}, 2},
+		{"k = 1\n[k]\nx = 2", []any{"k"}, 1},
+		{"m = { a = 1 }\n[m.b]\nx = 2", []any{"m", "a"}, 1},
+		{"m = { a = 1 }\n[m.b]\nx = 2", []any{"m", "b"}, 0},
+	} {
+		_, err := NewParser([]byte(c.doc)).Parse()
+		if got := Line([]byte(c.doc), c.path...); err == nil || got != c.want {
+			t.Errorf("%q: %v is on line %d, want %d, and it parses: %v", c.doc, c.path, got, c.want, err)
 		}
 	}
 }
@@ -1208,13 +1303,13 @@ func FuzzDocument(f *testing.F) {
 		paths := treePaths(tree, nil, nil)
 		for _, p := range paths[:min(len(paths), 64)] {
 			v, _ := reached(tree, p)
-			if n := d.Line(p...); n < 1 || n > len(text) || !lineWrites(text[n-1], p[len(p)-1], v) {
+			if n := Line(data, p...); n < 1 || n > len(text) || !lineWrites(text[n-1], p[len(p)-1], v) {
 				t.Fatalf("%v, which the document sets, is on line %d", p, n)
 			}
 			for _, step := range []any{"added", 0, -1, 1 << 20, 1.5} {
 				q := append(slices.Clip(p), step)
-				if _, held := reached(tree, q); held != (d.Line(q...) > 0) {
-					t.Fatalf("%v is on line %d, and the tree holding it is %t", q, d.Line(q...), held)
+				if _, held := reached(tree, q); held != (Line(data, q...) > 0) {
+					t.Fatalf("%v is on line %d, and the tree holding it is %t", q, Line(data, q...), held)
 				}
 			}
 		}
@@ -1274,7 +1369,7 @@ func FuzzDocument(f *testing.F) {
 							t.Fatalf("rename of %s to %s, in its table, wrote more than the key:\n%s", from, to, c.Bytes())
 						}
 						if now[i] != l {
-							n, at = n+1, at || i == d.Line(path...)-1
+							n, at = n+1, at || i == Line(data, path...)-1
 						}
 					}
 					_, table := v.(map[string]any)
