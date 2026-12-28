@@ -40,16 +40,16 @@ func (f Formatter) Format(data []byte) ([]byte, error) {
 	if strings.Trim(indent, " \t") != "" || len(indent) > 8 {
 		return nil, fmt.Errorf("indent %q is not up to 8 tabs and spaces", f.Indent)
 	}
-	tree, err := NewParser(data).Parse()
+	d, err := readDocument(data)
 	if err != nil {
 		return nil, err
 	}
 	if err := hiddenInComments(data); err != nil {
 		return nil, err
 	}
-	d := layout(data)
+	tree := d.tree
 	p := printer{indent: indent, align: f.Align}
-	p.document(&d, regroup(&d, tree), f.IndentTables)
+	p.document(d, regroup(d, tree), f.IndentTables)
 	out := p.buf.Bytes()
 	got, err := NewParser(out).Parse()
 	if err != nil {
@@ -70,13 +70,15 @@ func hides(r rune) bool {
 // hiddenInComments refuses a comment holding a rune hides reports; a comment has
 // no escape to write it as
 func hiddenInComments(data []byte) error {
-	lx := NewLexer(data)
-	for t := lx.NextToken(); t.Type != TokenEOF; t = lx.NextToken() {
+	lx := Lexer{input: data, line: 1, lean: true}
+	var t Token
+	for lx.scan(&t); t.Type != TokenEOF; lx.scan(&t) {
 		if t.Type != TokenComment {
 			continue
 		}
-		if i := strings.IndexFunc(t.Literal, hides); i >= 0 {
-			r, _ := utf8.DecodeRuneInString(t.Literal[i:])
+		text := data[t.Pos+1 : t.End] // past its #
+		if i := bytes.IndexFunc(text, hides); i >= 0 {
+			r, _ := utf8.DecodeRune(text[i:])
 			return fmt.Errorf("comment at line %d holds %U, which can hide text", t.Line, r)
 		}
 	}
@@ -189,14 +191,17 @@ func (t *tables) at(path Key) *tables {
 	return t
 }
 
-// headedOver reports a header naming path or a table it is under
-func (t *tables) headedOver(path Key) bool {
-	for _, k := range path {
-		if t = t.sub[k]; t == nil {
-			return false
-		}
-		if t.headed {
-			return true
+// headedOver reports a header naming the path its parts make, one after
+// another, or a table it is under
+func (t *tables) headedOver(parts ...Key) bool {
+	for _, path := range parts {
+		for _, k := range path {
+			if t = t.sub[k]; t == nil {
+				return false
+			}
+			if t.headed {
+				return true
+			}
 		}
 	}
 	return false
@@ -421,7 +426,7 @@ type cursor struct {
 	t   Token
 }
 
-func (c *cursor) next() { c.t = c.lx.NextToken() }
+func (c *cursor) next() { c.lx.scan(&c.t) }
 
 // spell is the token as written; a string's runes that can hide text escaped
 func (c *cursor) spell() string {

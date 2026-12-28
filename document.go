@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Key is a dotted key path, one segment per part: [a."b.c"] is Key{"a", "b.c"}
@@ -17,17 +18,21 @@ type Key []string
 
 // String spells the key as a document writes it, quoting segments that need it
 func (k Key) String() string {
-	parts := make([]string, len(k))
+	if len(k) == 1 && isBareKey(k[0]) {
+		return k[0]
+	}
+	var e encoder
 	for i, s := range k {
-		if t, err := keyText(s); err == nil {
-			parts[i] = t
+		if i > 0 {
+			e.buf.WriteByte('.')
+		}
+		if isBareKey(s) { // a key keyText refuses is never bare
+			e.buf.WriteString(s)
 		} else {
-			var e encoder
 			e.string(s)
-			parts[i] = e.buf.String()
 		}
 	}
-	return strings.Join(parts, ".")
+	return e.buf.String()
 }
 
 // under reports k is p or a key inside it
@@ -73,180 +78,142 @@ func (s statement) path() Key {
 	return append(slices.Clip(s.scope), s.key...)
 }
 
+// pathIn is path written after buf, which a caller that only reads the key lends
+// from its stack
+func (s statement) pathIn(buf Key) Key {
+	if s.header {
+		return s.key
+	}
+	return append(append(buf, s.scope...), s.key...)
+}
+
 // ParseDocument parses data as Parse does and keeps it for editing, less a byte
 // order mark that opens it; an edit writes a new slice, never into data
 func ParseDocument(data []byte) (*Document, error) {
-	data = bytes.TrimPrefix(data, bom)
-	tree, err := NewParser(data).Parse()
+	return readDocument(bytes.TrimPrefix(data, bom))
+}
+
+// readDocument parses data into a Document, its statements kept as the parser
+// passes them, then laid out
+func readDocument(data []byte) (*Document, error) {
+	d := &Document{data: data, foot: -1}
+	p := NewParser(data)
+	p.doc = d
+	tree, err := p.Parse()
 	if err != nil {
 		return nil, err
 	}
-	d := layout(data)
 	d.tree = tree
-	return &d, nil
+	if cap(d.stmts) > 2*len(d.stmts)+64 { // room kept for lines that were comments
+		d.stmts = slices.Clone(d.stmts)
+	}
+	d.layout()
+	return d, nil
 }
 
-// item is a statement, or a group of comment lines no blank line parts, with the
-// blank lines between it and the item before it or the file's start
-type item struct {
-	start, end int
-	stmt       int // its index in stmts, -1 for comments
-	gap        int
-}
+// group is comment lines no blank line parts, with the blank lines between
+// it and what is above it
+type group struct{ start, end, gap int }
 
-// layout splits a document the parser accepted into statements and units and
-// gives each comment group to the side fewer blank lines part it from, below on
-// a tie
-func layout(data []byte) Document {
-	d := Document{data: data, foot: -1}
-	items := d.scan()
-	para := make([]int, len(items)) // a statement's unit
-	open := false                   // no blank line since the last unit's last item
-	for k, it := range items {
-		open = open && it.gap == 0
-		if it.stmt < 0 {
-			continue
-		}
-		if !open {
-			d.units = append(d.units, unit{start: it.start, first: it.stmt})
-		}
-		para[k], open = len(d.units)-1, true
-		d.units[para[k]].end, d.units[para[k]].last = it.end, it.stmt+1
-	}
-	for i := 0; i < len(items); {
-		if items[i].stmt >= 0 {
-			i++
-			continue
-		}
-		j := i
-		for j < len(items) && items[j].stmt < 0 {
-			j++
-		}
-		split := placeComments(items, i, j)
-		for _, c := range items[i:split] {
-			if i == 0 {
-				d.pre = c.end
-			} else {
-				d.units[para[i-1]].end = max(d.units[para[i-1]].end, c.end)
-			}
-		}
-		for _, c := range items[split:j] {
-			if j < len(items) {
-				d.units[para[j]].start = min(d.units[para[j]].start, c.start)
-			} else if d.foot < 0 {
-				d.foot = c.start
-			}
-		}
-		if split < j && j < len(items) && items[j].gap == 0 {
-			d.stmts[items[j].stmt].lead = items[j-1].start
-		}
-		i = j
-	}
-	return d
-}
-
-// placeComments splits the comment groups items[i:j] at the widest run of blank
-// lines around them, the first of equals: those above it go with what is above,
-// the rest with what is below. The file's start counts as no blank line and its
-// end as half of one, so a comment touching a statement stays with it.
-func placeComments(items []item, i, j int) int {
-	split, widest := i, -1
-	for k := i; k <= j; k++ {
-		w := 1 // the file's end
-		switch {
-		case k == 0:
-			w = 0
-		case k < len(items):
-			w = 2 * items[k].gap
-		}
-		if w > widest {
-			split, widest = k, w
-		}
-	}
-	return split
-}
-
-// scan lexes data into its items, appending d.stmts
-func (d *Document) scan() (items []item) {
-	lx := Lexer{input: d.data, line: 1, lean: true}
-	t := lx.NextToken()
-	key := func() Key {
-		var k Key
-		for {
-			k = append(k, t.Literal)
-			if t = lx.NextToken(); t.Type != TokenDot {
-				return k
-			}
-			t = lx.NextToken()
-		}
-	}
-	// lineEnd takes a trailing comment and the newline, leaving t past them
-	lineEnd := func() int {
-		if t.Type == TokenComment {
-			t = lx.NextToken()
-		}
-		end := t.End
-		if t.Type != TokenEOF {
-			t = lx.NextToken()
-		}
-		return end
-	}
+// layout turns each statement the parser kept, the span of its tokens, into its
+// whole lines under its header, gathers the units, and gives each comment group
+// to the side fewer blank lines part it from, below on a tie: it splits the
+// groups between two statements at the widest run of blank lines around them,
+// the first of equals. The file's start counts as none and its end as half of one.
+func (d *Document) layout() {
 	var (
-		scope Key
-		blank int
+		groups []group
+		scope  Key
 	)
-	for t.Type != TokenEOF {
-		start := bytes.LastIndexByte(d.data[:t.Pos], '\n') + 1
-		s := statement{start: start, lead: start, scope: scope}
-		switch t.Type {
-		case TokenNewline:
-			blank++
-			t = lx.NextToken()
-			continue
-		case TokenComment:
-			end := lineEnd()
-			if n := len(items); n > 0 && items[n-1].stmt < 0 && blank == 0 {
-				items[n-1].end = end
+	d.units = make([]unit, 0, len(d.stmts)/4+1) // a guess: a table of four keys a unit
+	at := 0                                     // where the lines under the statement before start
+	for i := 0; i <= len(d.stmts); i++ {
+		to, last := len(d.data), i == len(d.stmts)
+		if !last {
+			s := &d.stmts[i]
+			s.start = bytes.LastIndexByte(d.data[:s.start], '\n') + 1
+			if nl := bytes.IndexByte(d.data[s.end:], '\n'); nl >= 0 {
+				s.end += nl + 1
 			} else {
-				items = append(items, item{start: start, end: end, stmt: -1, gap: blank})
+				s.end = len(d.data)
 			}
-			blank = 0
-			continue
-		case TokenLBracket:
-			s.header, t = true, lx.NextToken()
-			if t.Type == TokenLBracket {
-				s.array, t = true, lx.NextToken()
-			}
-			s.key = key()
-			for t.Type == TokenRBracket {
-				t = lx.NextToken()
-			}
-			s.scope, scope = nil, s.key
-		default: // a key
-			s.key = key()
-			t = lx.NextToken() // past =
-			s.value[0] = t.Pos
-			for depth := 0; ; {
-				switch t.Type {
-				case TokenLBracket, TokenLBrace:
-					depth++
-				case TokenRBracket, TokenRBrace:
-					depth--
-				}
-				if t.Type != TokenNewline && t.Type != TokenComment {
-					s.value[1] = t.End
-				}
-				if t = lx.NextToken(); depth == 0 && (t.Type == TokenNewline || t.Type == TokenComment || t.Type == TokenEOF) {
-					break
-				}
+			if s.lead, to = s.start, s.start; s.header {
+				scope = s.key
+			} else {
+				s.scope = scope
 			}
 		}
-		s.end = lineEnd()
-		items = append(items, item{start: s.start, end: s.end, stmt: len(d.stmts), gap: blank})
-		d.stmts = append(d.stmts, s)
-		blank = 0
+		var gap int // the blank lines right above the statement
+		groups, gap = d.comments(groups[:0], at, to)
+		n := len(groups)
+		split, widest := 0, -1
+		for k := 0; k <= n; k++ {
+			w := 1 // the file's end
+			switch {
+			case k == 0 && i == 0:
+				w = 0
+			case k < n:
+				w = 2 * groups[k].gap
+			case !last:
+				w = 2 * gap
+			}
+			if w > widest {
+				split, widest = k, w
+			}
+		}
+		switch {
+		case split == 0:
+		case i == 0:
+			d.pre = groups[split-1].end
+		default:
+			d.units[len(d.units)-1].end = groups[split-1].end
+		}
+		if last {
+			if split < n {
+				d.foot = groups[split].start
+			}
+			break
+		}
+		s := &d.stmts[i]
+		if i == 0 || widest > 0 { // a blank line since the statement before
+			d.units = append(d.units, unit{start: s.start, first: i})
+		}
+		u := &d.units[len(d.units)-1]
+		u.end, u.last, at = s.end, i+1, s.end
+		if split < n {
+			if u.start = min(u.start, groups[split].start); gap == 0 {
+				s.lead = groups[n-1].start
+			}
+		}
 	}
-	return items
+}
+
+// comments adds the comment groups of data[from:to], whole lines each blank or a
+// comment, to groups, and counts the blank lines under the last
+func (d *Document) comments(groups []group, from, to int) ([]group, int) {
+	blank := 0
+	for from < to {
+		end := to
+		if nl := bytes.IndexByte(d.data[from:to], '\n'); nl >= 0 {
+			end = from + nl + 1
+		}
+		line := d.data[from:end]
+		if from == 0 {
+			line = bytes.TrimPrefix(line, bom)
+		}
+		line = bytes.TrimLeft(line, " \t")
+		switch n := len(groups); {
+		case len(line) == 0: // blanks that end the file are no line
+		case line[0] != '#':
+			blank++
+		case n > 0 && blank == 0:
+			groups[n-1].end = end
+		default:
+			groups, blank = append(groups, group{from, end, blank}), 0
+		}
+		from = end
+	}
+	return groups, blank
 }
 
 // Bytes is the document as it now reads; the caller must not change it
@@ -346,16 +313,14 @@ func unmapped(data any, t reflect.Type, at Key, seen map[string]Key, depth int) 
 // array it is reached through. It reports whether anything was removed.
 func (d *Document) Delete(keys ...Key) (bool, error) {
 	was := *d
-	named := make(map[string]bool, len(keys))
+	var named tables
 	for _, k := range keys {
-		named[k.String()] = true
+		named.at(spelled(k)).headed = true
 	}
 	gone := make([]bool, len(d.stmts))
 	some := false
 	for i, s := range d.stmts {
-		for p := s.path(); len(p) > 0 && !gone[i]; p = p[:len(p)-1] {
-			gone[i] = named[p.String()]
-		}
+		gone[i] = named.headedOver(s.scope, s.key)
 		some = some || gone[i]
 	}
 	if some {
@@ -371,6 +336,19 @@ func (d *Document) Delete(keys ...Key) (bool, error) {
 	return some || inside, nil
 }
 
+// spelled is key as Delete tells keys apart, by their spelling: a byte that is
+// no UTF-8 reads as U+FFFD, as Key.String writes it
+func spelled(key Key) Key {
+	if !slices.ContainsFunc(key, func(s string) bool { return !utf8.ValidString(s) }) {
+		return key
+	}
+	out := make(Key, len(key))
+	for i, s := range key {
+		out[i] = string([]rune(s))
+	}
+	return out
+}
+
 // dropInside removes each of keys from each value written inline that holds it, and
 // reports whether one did
 func (d *Document) dropInside(keys []Key) (bool, error) {
@@ -380,11 +358,17 @@ func (d *Document) dropInside(keys []Key) (bool, error) {
 			under[k[:n].String()] = append(under[k[:n].String()], k)
 		}
 	}
+	if len(under) == 0 {
+		return false, nil
+	}
 	var out []byte
 	at := 0
 	for _, s := range d.stmts {
+		if s.header || !d.inline(s) {
+			continue
+		}
 		p := s.path()
-		if s.header || !d.inline(s) || len(under[p.String()]) == 0 {
+		if len(under[p.String()]) == 0 {
 			continue
 		}
 		old, err := d.valueOf(s)
@@ -581,7 +565,8 @@ func (d *Document) setTable(w where, key Key, v any) error {
 		_, lo, hi := d.span(w)
 		gone, under := make([]bool, len(d.stmts)), append(slices.Clip(key), k)
 		for i := lo; i < hi; i++ {
-			gone[i] = d.stmts[i].path().under(under)
+			var buf [8]string
+			gone[i] = d.stmts[i].pathIn(buf[:0]).under(under)
 		}
 		if err := d.drop(gone); err != nil {
 			return err
@@ -623,7 +608,8 @@ func (d *Document) setTables(w where, key Key, v any) error {
 		_, lo, hi := d.span(at(st.i))
 		gone := make([]bool, len(d.stmts))
 		for i := lo; i < hi; i++ {
-			gone[i] = d.stmts[i].path().under(key)
+			var buf [8]string
+			gone[i] = d.stmts[i].pathIn(buf[:0]).under(key)
 		}
 		if err := d.drop(gone); err != nil {
 			return err
@@ -678,7 +664,8 @@ func (d *Document) beside(w where, above bool) spot {
 	}
 	last := own
 	for i := lo; i < hi; i++ {
-		if d.stmts[i].path().under(w[len(w)-1].of) {
+		var buf [8]string
+		if d.stmts[i].pathIn(buf[:0]).under(w[len(w)-1].of) {
 			last = i
 		}
 	}
@@ -1296,14 +1283,15 @@ func (d *Document) find(w where, key Key) (place, error) {
 	last := -1 // the last statement of the table w names
 	for i := lo; i < hi; i++ {
 		s := d.stmts[i]
-		p := s.path()
+		var buf [8]string
+		p := s.pathIn(buf[:0]) // read here alone: what outlives the statement is its own key
 		if len(w) > 0 && p.under(w[len(w)-1].of) {
 			last = i
 		}
 		switch {
 		case s.header && s.array && i != own && key.under(p):
 			if len(p) < len(key) {
-				return pl, fmt.Errorf("key %s is under the array of tables %s", key, p)
+				return pl, fmt.Errorf("key %s is under the array of tables %s", key, s.key)
 			}
 			pl.tables = true
 		case !s.header && key.under(p):
@@ -1312,7 +1300,7 @@ func (d *Document) find(w where, key Key) (place, error) {
 		case p.under(key):
 			pl.table = true
 		case s.header && slices.Equal(p, parent):
-			pl.at, pl.scope = s.end, p
+			pl.at, pl.scope = s.end, s.key
 		case !s.header && len(p) > len(parent) && p.under(parent) && parent.under(s.scope):
 			if !slices.Equal(pl.scope, parent) || slices.Equal(s.scope, parent) {
 				pl.at, pl.scope = s.end, s.scope
@@ -1362,25 +1350,84 @@ func (d *Document) apart(at int) spot {
 	return sp
 }
 
-// head is a table src heads, by its name, as Fill places one d lacks: the last
+// paths numbers key paths, a path by the number of the path it is under and
+// its last part, the root 0: Fill holds what it knows of a key by that number,
+// so no key is spelled to be found
+type paths struct {
+	ids   map[edge]int
+	known []known
+	read  bool // d's statements are numbered
+}
+
+type edge struct {
+	under int
+	part  string
+}
+
+// known is what Fill knows of a key. The statements of d are 1 more than their
+// index, 0 for none: the last that sets the key, the first that heads it and the
+// last under it. placed is where Fill puts the key, last the key src set last in it.
+type known struct {
+	key, header, under int
+	placed             *insertion
+	last               int
+}
+
+// step is the number of the key part under the key numbered under
+func (ix *paths) step(under int, part string) int {
+	e := edge{under, part}
+	n := ix.ids[e]
+	if n == 0 {
+		n = len(ix.known)
+		ix.ids[e], ix.known = n, append(ix.known, known{})
+	}
+	return n
+}
+
+func (ix *paths) of(key Key) int {
+	n := 0
+	for _, k := range key {
+		n = ix.step(n, k)
+	}
+	return n
+}
+
+// statements numbers the keys d's statements set, head and stand under, once
+func (ix *paths) statements(d *Document) {
+	if ix.read {
+		return
+	}
+	ix.read = true
+	for i, s := range d.stmts {
+		var buf [8]string
+		p := s.pathIn(buf[:0])
+		n := 0
+		for j, k := range p {
+			if n = ix.step(n, k); s.header || j < len(p)-1 {
+				ix.known[n].under = i + 1
+			}
+		}
+		switch k := &ix.known[n]; {
+		case !s.header:
+			k.key = i + 1
+		case !s.array && k.header == 0:
+			k.header = i + 1
+		}
+	}
+}
+
+// head is a table src heads, by its number, as Fill places one d lacks: the last
 // statement d sets under it and the first header d has for a table src heads after
 // it, -1 for none
 type head struct {
-	name       string
-	last, next int
+	id, last, next int
 }
 
 // heads is the tables src heads in its order, arrays of tables and what is under
-// one left out, read against d in one walk of each
-func (d *Document) heads(src *Document) []head {
-	type node struct {
-		sub          map[string]*node
-		last, header int
-	}
-	root := &node{}
+// one left out, read against the statements of d
+func (ix *paths) heads(src *Document) []head {
 	var (
 		out   []head
-		nodes []*node
 		under tables
 	)
 	for _, s := range src.stmts {
@@ -1390,41 +1437,14 @@ func (d *Document) heads(src *Document) []head {
 		if !s.header || under.headedOver(s.key) {
 			continue
 		}
-		n := root
-		for _, k := range s.key {
-			c := n.sub[k]
-			if c == nil {
-				c = &node{last: -1, header: -1}
-				if n.sub == nil {
-					n.sub = make(map[string]*node)
-				}
-				n.sub[k] = c
-			}
-			n = c
-		}
-		out, nodes = append(out, head{name: s.key.String()}), append(nodes, n)
-	}
-	for i, s := range d.stmts {
-		p := s.path()
-		if !s.header {
-			p = p[:len(p)-1]
-		}
-		n := root
-		for _, k := range p {
-			if n = n.sub[k]; n == nil {
-				break
-			}
-			n.last = i
-		}
-		if n != nil && n != root && s.header && !s.array && n.header < 0 {
-			n.header = i
-		}
+		id := ix.of(s.key)
+		out = append(out, head{id: id, last: ix.known[id].under - 1})
 	}
 	next := -1
-	for j := len(nodes) - 1; j >= 0; j-- {
-		out[j].last, out[j].next = nodes[j].last, next
-		if nodes[j].header >= 0 {
-			next = nodes[j].header
+	for j := len(out) - 1; j >= 0; j-- {
+		out[j].next = next
+		if h := ix.known[out[j].id].header; h > 0 {
+			next = h - 1
 		}
 	}
 	return out
@@ -1528,15 +1548,21 @@ func (d *Document) inOrder(a, b []Key) []Key {
 // fillInside adds each key src sets that d lacks under a table d writes inline,
 // outside any array of tables, to that table, and names them in src's order
 func (d *Document) fillInside(src *Document) ([]Key, error) {
+	if !slices.ContainsFunc(d.stmts, func(s statement) bool { return !s.header && d.data[s.value[0]] == '{' }) {
+		return nil, nil
+	}
 	at := make(map[string]int) // d's statements setting an inline table, by their keys
 	var arrays tables
 	for i, s := range d.stmts {
 		switch {
 		case s.header && s.array:
 			arrays.at(s.key).headed = true
-		case !s.header && d.data[s.value[0]] == '{' && !arrays.headedOver(s.path()):
+		case !s.header && d.data[s.value[0]] == '{' && !arrays.headedOver(s.scope, s.key):
 			at[s.path().String()] = i
 		}
+	}
+	if len(at) == 0 {
+		return nil, nil
 	}
 	var (
 		added []Key
@@ -1549,7 +1575,7 @@ func (d *Document) fillInside(src *Document) ([]Key, error) {
 		if s.header && s.array {
 			under.at(p).headed = true
 		}
-		if s.header || len(at) == 0 || under.headedOver(p) {
+		if s.header || under.headedOver(p) {
 			continue
 		}
 		for n := len(p) - 1; n > 0; n-- {
@@ -1596,37 +1622,31 @@ func (d *Document) fillInside(src *Document) ([]Key, error) {
 // header and that header's comments after the table src heads before it, else above
 // the next one src heads that d has a header for, else where Set puts a new table.
 func (d *Document) fillLines(src *Document) ([]Key, error) {
-	keys, headers := make(map[string]statement), make(map[string]statement)
-	for _, s := range d.stmts {
-		switch k := s.path().String(); {
-		case !s.header:
-			keys[k] = s
-		case !s.array && headers[k].end == 0:
-			headers[k] = s
-		}
-	}
-	heads := d.heads(src)
 	var (
 		added  []Key
 		arrays tables // the arrays of tables src's headers name
 		ins    []*insertion
-		nth    = -1 // the index in heads of the table src headed last
+		heads  []head             // the tables src heads, read when one is placed
+		nth    = -1               // the index in heads of the table src headed last
+		past   map[int]*insertion // what goes past a statement of d, by its end
 	)
-	past := make(map[int]*insertion)      // what goes past a statement of d, by its end
-	placed := make(map[string]*insertion) // where each key Fill adds goes, by the key
-	last := make(map[string]Key)          // the key src set last in each table, by the table
+	ix := paths{ids: make(map[edge]int, 2*len(src.stmts)), known: make([]known, 1, 2*len(src.stmts)+1)}
 	open := func(at spot) *insertion {
 		if in := past[at.at]; in != nil && !at.table {
 			return in
 		}
 		in := &insertion{spot: at}
 		if ins = append(ins, in); !at.table {
+			if past == nil {
+				past = make(map[int]*insertion)
+			}
 			past[at.at] = in
 		}
 		return in
 	}
 	for _, s := range src.stmts {
-		p := s.path()
+		var buf [8]string
+		p := s.pathIn(buf[:0]) // read here alone: a key that is kept is another copy
 		if s.header && s.array {
 			arrays.at(p).headed = true
 		}
@@ -1636,22 +1656,25 @@ func (d *Document) fillLines(src *Document) ([]Key, error) {
 		if s.header {
 			nth++
 		}
-		name, table := p.String(), p[:len(p)-1]
-		prev := last[table.String()].String()
+		table := ix.of(p[:len(p)-1])
+		id := ix.step(table, p[len(p)-1])
+		prev := ix.known[table].last // the key src set before this one in its table
 		if !s.header {
-			last[table.String()] = p
+			ix.known[table].last = id
 		}
-		if placed[name] != nil || d.holds(p, keys) {
+		if ix.known[id].placed != nil || d.holds(p, &ix) {
 			continue
 		}
-		st, set := keys[prev]
-		h, headed := headers[table.String()]
+		ix.statements(d)
 		var in *insertion
 		switch {
 		case s.header:
+			if heads == nil {
+				heads = ix.heads(src)
+			}
 			at, ok := spot{}, false
 			if nth > 0 {
-				if prev := placed[heads[nth-1].name]; prev != nil {
+				if prev := ix.known[heads[nth-1].id].placed; prev != nil {
 					// right after the table Fill placed, which hands it what it ends with
 					at, ok = prev.spot, true
 					at.head, prev.foot = "\n", ""
@@ -1665,28 +1688,30 @@ func (d *Document) fillLines(src *Document) ([]Key, error) {
 			if !ok {
 				at = d.newTable()
 			}
-			at.scope = p
+			at.scope = s.key
 			in = open(at)
-		case prev != "" && placed[prev] != nil:
-			in = placed[prev]
-		case prev != "" && set:
+		case prev > 0 && ix.known[prev].placed != nil:
+			in = ix.known[prev].placed
+		case prev > 0 && ix.known[prev].key > 0:
+			st := d.stmts[ix.known[prev].key-1]
 			in = open(spot{at: st.end, scope: st.scope})
-		case placed[table.String()] != nil:
-			in = placed[table.String()]
-		case headed:
-			in = open(spot{at: h.end, scope: table})
+		case ix.known[table].placed != nil:
+			in = ix.known[table].placed
+		case ix.known[table].header > 0:
+			h := d.stmts[ix.known[table].header-1]
+			in = open(spot{at: h.end, scope: h.key})
 		default:
-			pl, err := d.find(nil, p)
+			pl, err := d.find(nil, s.path())
 			if err != nil {
 				return nil, err
 			}
 			if in = open(pl.spot); pl.spot.table {
-				placed[table.String()] = in
+				ix.known[table].placed = in
 			}
 		}
 		in.lines = append(in.lines, src.lines(s, p[len(in.scope):])...)
-		if placed[name] = in; !s.header {
-			added = append(added, p)
+		if ix.known[id].placed = in; !s.header {
+			added = append(added, s.path())
 		}
 	}
 	if len(ins) == 0 {
@@ -1698,16 +1723,21 @@ func (d *Document) fillLines(src *Document) ([]Key, error) {
 	return added, nil
 }
 
-// holds reports d has a value at key or over it: a key it sets, keys by their
-// names, that key is or is inside, or a value other than a table at a prefix of key
-func (d *Document) holds(key Key, keys map[string]statement) bool {
+// holds reports d has a value at key or over it: its tree holds one there, or one
+// other than a table at a prefix of key, or a statement of d sets key or a key
+// it is inside
+func (d *Document) holds(key Key, ix *paths) bool {
 	m := d.tree
 	for i, k := range key {
-		if _, ok := keys[key[:i+1].String()]; ok {
-			return true
-		}
 		v, ok := m[k]
 		if !ok {
+			ix.statements(d)
+			n := 0
+			for _, k := range key[:i+1] {
+				if n = ix.step(n, k); ix.known[n].key > 0 {
+					return true
+				}
+			}
 			return false
 		}
 		if m, ok = v.(map[string]any); !ok {

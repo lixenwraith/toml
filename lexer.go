@@ -15,6 +15,10 @@ type Lexer struct {
 	// lean is a parser's lexer: a comment or number carries no Literal, the parser
 	// reading what it needs from Pos and End, so neither allocates
 	lean bool
+	// words holds the keys and strings a lean lexer has read from wordsAt on,
+	// one after another, each cut from it
+	words   *strings.Builder
+	wordsAt int
 }
 
 func NewLexer(input []byte) *Lexer {
@@ -22,69 +26,80 @@ func NewLexer(input []byte) *Lexer {
 }
 
 func (l *Lexer) NextToken() Token {
-	l.skipWhitespace()
-	start := l.pos
-	t := l.next()
-	t.Pos, t.End = start, l.pos
+	var t Token
+	l.scan(&t)
 	return t
 }
 
-func (l *Lexer) next() Token {
+// scan reads the next token into t, where its reader keeps it: a Token
+// returned is copied on each of the calls it passes through
+func (l *Lexer) scan(t *Token) {
+	l.skipWhitespace()
+	start := l.pos
+	l.next(t)
+	t.Pos, t.End = start, l.pos
+}
+
+func (l *Lexer) next(t *Token) {
 	if l.pos >= len(l.input) {
-		return l.newToken(TokenEOF, "")
+		l.set(t, TokenEOF, "")
+		return
 	}
 
 	ch := l.peek()
 	switch ch {
 	case '\n':
-		l.advance()
-		return l.newToken(TokenNewline, "\n")
+		l.pos++
+		l.line++
+		l.col = 0
+		l.set(t, TokenNewline, "\n")
 	case '#':
-		return l.readComment()
+		l.readComment(t)
 	case '=':
-		l.advance()
-		return l.newToken(TokenEqual, "=")
+		l.mark(t, TokenEqual, "=")
 	case '.':
-		l.advance()
-		return l.newToken(TokenDot, ".")
+		l.mark(t, TokenDot, ".")
 	case ',':
-		l.advance()
-		return l.newToken(TokenComma, ",")
+		l.mark(t, TokenComma, ",")
 	case '[':
-		l.advance()
-		return l.newToken(TokenLBracket, "[")
+		l.mark(t, TokenLBracket, "[")
 	case ']':
-		l.advance()
-		return l.newToken(TokenRBracket, "]")
+		l.mark(t, TokenRBracket, "]")
 	case '{':
-		l.advance()
-		return l.newToken(TokenLBrace, "{")
+		l.mark(t, TokenLBrace, "{")
 	case '}':
-		l.advance()
-		return l.newToken(TokenRBrace, "}")
+		l.mark(t, TokenRBrace, "}")
 	case '"':
-		return l.readString()
+		l.readString(t)
+	case '+':
+		if isDigit(rune(l.byteAt(l.pos + 1))) {
+			l.readNumber(t)
+		} else {
+			// Lone + is invalid TOML
+			l.advance()
+			l.set(t, TokenError, "unexpected character: +")
+		}
+	default:
+		switch {
+		case isDigit(ch) || ch == '-' && isDigit(rune(l.byteAt(l.pos+1))):
+			l.readNumber(t)
+		case isAlpha(ch) || ch == '_' || ch == '-': // a bare key may start with a hyphen, not a digit
+			l.readIdent(t)
+		default:
+			l.advance()
+			l.set(t, TokenError, fmt.Sprintf("unexpected character: %q", ch))
+		}
 	}
-
-	// Number: digit or sign+digit
-	if isDigit(ch) || (ch == '+' || ch == '-') && isDigit(rune(l.byteAt(l.pos+1))) {
-		return l.readNumber()
-	}
-	if ch == '+' {
-		// Lone + is invalid TOML
-		l.advance()
-		return l.newToken(TokenError, "unexpected character: +")
-	}
-	// A bare key may start with a hyphen, not a digit
-	if isAlpha(ch) || ch == '_' || ch == '-' {
-		return l.readIdent()
-	}
-
-	l.advance()
-	return l.newToken(TokenError, fmt.Sprintf("unexpected character: %q", ch))
 }
 
-func (l *Lexer) readNumber() Token {
+// mark takes the one-byte token at pos
+func (l *Lexer) mark(t *Token, typ TokenType, literal string) {
+	l.pos++
+	l.col++
+	l.set(t, typ, literal)
+}
+
+func (l *Lexer) readNumber(t *Token) {
 	start, startCol := l.pos, l.col
 	i := start
 	if c := l.input[i]; c == '+' || c == '-' {
@@ -111,9 +126,11 @@ func (l *Lexer) readNumber() Token {
 			}
 			l.skipTo(j)
 			if j == i {
-				return Token{Type: TokenError, Literal: none, Line: l.line, Col: startCol}
+				*t = Token{Type: TokenError, Literal: none, Line: l.line, Col: startCol}
+				return
 			}
-			return l.number(TokenInteger, start, startCol)
+			l.number(t, TokenInteger, start, startCol)
+			return
 		}
 	}
 
@@ -124,7 +141,8 @@ func (l *Lexer) readNumber() Token {
 		typ, i = TokenFloat, l.digits(i+1)
 		if l.byteAt(i) == '.' && isDigit(rune(l.byteAt(i+1))) {
 			l.skipTo(i)
-			return Token{Type: TokenError, Literal: "invalid number: multiple decimal points", Line: l.line, Col: startCol}
+			*t = Token{Type: TokenError, Literal: "invalid number: multiple decimal points", Line: l.line, Col: startCol}
+			return
 		}
 	}
 	// Exponent: e/E followed by optional sign and digits
@@ -138,15 +156,14 @@ func (l *Lexer) readNumber() Token {
 		}
 	}
 	l.skipTo(i)
-	return l.number(typ, start, startCol)
+	l.number(t, typ, start, startCol)
 }
 
-func (l *Lexer) number(typ TokenType, start, col int) Token {
-	t := Token{Type: typ, Line: l.line, Col: col}
+func (l *Lexer) number(t *Token, typ TokenType, start, col int) {
+	t.Type, t.Literal, t.Line, t.Col = typ, "", l.line, col
 	if !l.lean {
 		t.Literal = string(l.input[start:l.pos])
 	}
-	return t
 }
 
 // digits is the offset past the decimal digits at i
@@ -157,7 +174,7 @@ func (l *Lexer) digits(i int) int {
 	return i
 }
 
-func (l *Lexer) readIdent() Token {
+func (l *Lexer) readIdent(t *Token) {
 	start, i := l.pos, l.pos
 	for i < len(l.input) {
 		if c := rune(l.input[i]); isAlpha(c) || isDigit(c) || c == '_' || c == '-' {
@@ -169,20 +186,46 @@ func (l *Lexer) readIdent() Token {
 	l.skipTo(i)
 	switch lit := l.input[start:i]; string(lit) {
 	case "true":
-		return l.newToken(TokenBool, "true")
+		l.set(t, TokenBool, "true")
 	case "false":
-		return l.newToken(TokenBool, "false")
+		l.set(t, TokenBool, "false")
 	default:
-		return l.newToken(TokenIdent, string(lit))
+		l.set(t, TokenIdent, l.text(start, i))
 	}
 }
 
-func (l *Lexer) newToken(typ TokenType, literal string) Token {
-	col := l.col - len(literal)
-	if col < 0 {
-		col = 0
+// chunk bounds the text a lean lexer gathers in one allocation, and so what a
+// key or a string kept from a document keeps with it
+const chunk = 1 << 10
+
+// text is input[a:b] as a string. A lean lexer writes a short one after the last
+// in words, which never rewrites what it holds, and cuts it from there: one
+// allocation for a run of keys and strings, where each took its own.
+func (l *Lexer) text(a, b int) string {
+	n := b - a
+	if !l.lean || n == 0 || n > chunk/4 {
+		return string(l.input[a:b])
 	}
-	return Token{Type: typ, Literal: literal, Line: l.line, Col: col}
+	if l.words == nil || l.words.Cap()-l.words.Len() < n {
+		// Room for the words of what is left to read: a quarter of it, or of a
+		// short input 32 bytes, until the words so far say what share they are
+		rest := min(len(l.input)-b, 8*chunk)
+		room := max(rest/4, min(rest, 32))
+		if l.words != nil {
+			room = rest * l.words.Len() / max(a-l.wordsAt, 1) * 9 / 8
+		}
+		l.words, l.wordsAt = new(strings.Builder), a
+		l.words.Grow(min(chunk, n+room))
+	}
+	at := l.words.Len()
+	l.words.Write(l.input[a:b])
+	return l.words.String()[at:]
+}
+
+// set makes t the token that ends at the lexer's column, a field at a time:
+// a Token assigned whole is moved through the collector's barrier
+func (l *Lexer) set(t *Token, typ TokenType, literal string) {
+	t.Type, t.Literal, t.Line, t.Col = typ, literal, l.line, max(l.col-len(literal), 0)
 }
 
 func (l *Lexer) advance() rune {
@@ -251,7 +294,7 @@ func (l *Lexer) skipWhitespace() {
 
 // readComment refuses control characters but tab, as TOML does: an ESC or a
 // lone CR in a comment can hide the key after it from a reader.
-func (l *Lexer) readComment() Token {
+func (l *Lexer) readComment(t *Token) {
 	l.advance() // '#'
 	start := l.pos
 	for l.pos < len(l.input) {
@@ -260,7 +303,8 @@ func (l *Lexer) readComment() Token {
 			break
 		}
 		if c < 0x20 && c != '\t' || c == 0x7f {
-			return l.newToken(TokenError, fmt.Sprintf("control character %q in comment", rune(c)))
+			l.set(t, TokenError, fmt.Sprintf("control character %q in comment", rune(c)))
+			return
 		}
 		w := 1
 		if c >= utf8.RuneSelf {
@@ -270,13 +314,14 @@ func (l *Lexer) readComment() Token {
 		l.col++
 	}
 	if l.lean {
-		return l.newToken(TokenComment, "")
+		l.set(t, TokenComment, "")
+		return
 	}
-	return l.newToken(TokenComment, string(l.input[start:l.pos]))
+	l.set(t, TokenComment, string(l.input[start:l.pos]))
 }
 
 // readString takes a string without escapes in one allocation, the string itself
-func (l *Lexer) readString() Token {
+func (l *Lexer) readString(t *Token) {
 	l.advance() // opening quote
 	start := l.pos
 	for i := start; i < len(l.input); i++ {
@@ -284,18 +329,19 @@ func (l *Lexer) readString() Token {
 		if c == '"' {
 			l.col += utf8.RuneCount(l.input[start:i]) + 1
 			l.pos = i + 1
-			return l.newToken(TokenString, string(l.input[start:i]))
+			l.set(t, TokenString, l.text(start, i))
+			return
 		}
 		if c == '\\' || c < 0x20 && c != '\t' || c == 0x7f {
 			break
 		}
 	}
-	return l.readEscaped()
+	l.readEscaped(t)
 }
 
 // readEscaped decodes a string's escapes into one buffer sized to its source,
 // which an escape only shortens
-func (l *Lexer) readEscaped() Token {
+func (l *Lexer) readEscaped(t *Token) {
 	var result strings.Builder
 	result.Grow(l.stringBound())
 	escaped := false
@@ -303,11 +349,13 @@ func (l *Lexer) readEscaped() Token {
 	for l.pos < len(l.input) {
 		ch := l.peek()
 		if ch < 0x20 && ch != '\t' || ch == 0x7f {
-			return l.newToken(TokenError, "unterminated string: newline in basic string")
+			l.set(t, TokenError, "unterminated string: newline in basic string")
+			return
 		}
 		if ch == '"' && !escaped {
 			l.advance()
-			return l.newToken(TokenString, result.String())
+			l.set(t, TokenString, result.String())
+			return
 		}
 		if ch == '\\' && !escaped {
 			escaped = true
@@ -345,7 +393,8 @@ func (l *Lexer) readEscaped() Token {
 				for j := 0; j < n; j++ {
 					d, ok := hexDigitVal(l.peek())
 					if !ok {
-						return l.newToken(TokenError, "invalid unicode escape: expected hex digit")
+						l.set(t, TokenError, "invalid unicode escape: expected hex digit")
+						return
 					}
 					code = code<<4 | rune(d)
 					l.advance()
@@ -353,7 +402,8 @@ func (l *Lexer) readEscaped() Token {
 				// ValidRune rejects surrogates and > U+10FFFF (spec: scalar values only).
 				// \UFFFFFFFF overflows rune's sign bit -> negative -> rejected here too.
 				if !utf8.ValidRune(code) {
-					return l.newToken(TokenError, fmt.Sprintf("invalid unicode escape: U+%X is not a scalar value", code))
+					l.set(t, TokenError, fmt.Sprintf("invalid unicode escape: U+%X is not a scalar value", code))
+					return
 				}
 				result.WriteRune(code)
 				escaped = false
@@ -370,7 +420,7 @@ func (l *Lexer) readEscaped() Token {
 		}
 		l.advance()
 	}
-	return l.newToken(TokenError, "unterminated string")
+	l.set(t, TokenError, "unterminated string")
 }
 
 // stringBound is the source length of the string at pos, through its closing

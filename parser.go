@@ -1,6 +1,7 @@
 package toml
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -21,7 +22,6 @@ type Parser struct {
 	nfrozen   int
 	frozenSet map[uintptr]bool
 	curToken  Token
-	peekToken Token
 	// Value nesting depth (arrays / inline tables)
 	depth int
 	// Tables (maps) a document may create; 0 means DefaultMaxTables
@@ -30,6 +30,12 @@ type Parser struct {
 	// Elements of the arrays being parsed, an inner array's above its parent's,
 	// so each array is one allocation of its final length
 	values []any
+	// A Document's parser keeps each statement it reads in doc, as the span of
+	// its tokens, its key copied to slab; last is where the token before
+	// curToken ends
+	doc  *Document
+	slab []string
+	last int
 }
 
 // Recursion bound for parseValue -> parseArray/parseInlineTable
@@ -44,7 +50,6 @@ func NewParser(input []byte) *Parser {
 	p := &Parser{lexer: Lexer{input: input, line: 1, lean: true}, root: make(map[string]any)}
 	p.current = p.root
 	p.nextToken()
-	p.nextToken()
 	return p
 }
 
@@ -57,13 +62,15 @@ func (p *Parser) newTable() (map[string]any, error) {
 	return make(map[string]any), nil
 }
 
+// nextToken reads the token after curToken over it: the lexer stands where
+// curToken ends, and its next byte is all a header reads ahead
 func (p *Parser) nextToken() {
-	p.curToken = p.peekToken
-	p.peekToken = p.lexer.NextToken()
+	p.last = p.curToken.End
+	p.lexer.scan(&p.curToken)
 
 	// Skip comments automatically
-	for p.peekToken.Type == TokenComment {
-		p.peekToken = p.lexer.NextToken()
+	for p.curToken.Type == TokenComment {
+		p.lexer.scan(&p.curToken)
 	}
 }
 
@@ -105,11 +112,9 @@ func (p *Parser) parseStatement() error {
 // parseTableDeclaration handles [key] and [[key]]; the doubled brackets of
 // an array of tables are one delimiter, so "[ [a] ]" is no header
 func (p *Parser) parseTableDeclaration() error {
-	isArray := false
-	if p.peekToken.Type == TokenLBracket && adjacent(p.curToken, p.peekToken) {
-		// It is [[ ...
+	isArray, start := p.lexer.byteAt(p.curToken.End) == '[', p.curToken.Pos
+	if isArray {
 		p.nextToken() // consume first [
-		isArray = true
 	}
 	p.nextToken() // consume [
 
@@ -121,7 +126,7 @@ func (p *Parser) parseTableDeclaration() error {
 	}
 
 	if isArray {
-		if p.curToken.Type != TokenRBracket || p.peekToken.Type != TokenRBracket || !adjacent(p.curToken, p.peekToken) {
+		if p.curToken.Type != TokenRBracket || p.lexer.byteAt(p.curToken.End) != ']' {
 			return fmt.Errorf("expected ]] closing array table at line %d", p.curToken.Line)
 		}
 		p.nextToken() // consume first ]
@@ -131,6 +136,10 @@ func (p *Parser) parseTableDeclaration() error {
 		return fmt.Errorf("expected closing bracket for table at line %d", p.curToken.Line)
 	}
 	p.nextToken() // consume final ]
+	if p.doc != nil {
+		s := p.keep(start, keys)
+		s.header, s.array = true, isArray
+	}
 
 	// Define scope
 	return p.setTableScope(keys, isArray)
@@ -223,6 +232,7 @@ func (p *Parser) setTableScope(keys []string, isArrayOfTables bool) error {
 }
 
 func (p *Parser) parseKeyValuePair(scope map[string]any) error {
+	start := p.curToken.Pos
 	// Parse Key (dotted allowed: a.b.c = 1)
 	var buf [4]string
 	keys, err := p.parseKeyParts(buf[:0])
@@ -235,11 +245,39 @@ func (p *Parser) parseKeyValuePair(scope map[string]any) error {
 	}
 	p.nextToken() // consume =
 
+	from := p.curToken.Pos
 	val, err := p.parseValue()
 	if err != nil {
 		return err
 	}
+	if p.doc != nil {
+		p.keep(start, keys).value = [2]int{from, p.last}
+	}
 	return p.assignValue(scope, keys, val)
+}
+
+// keep adds the statement just read, from start to the last token, to the
+// Document being parsed, its key a copy: keys is on its reader's stack. The
+// statement is filled where it stands, as a token is.
+func (p *Parser) keep(start int, keys []string) *statement {
+	d := p.doc
+	n := len(d.stmts) // room for as many again
+	if n == 0 {
+		// At first for a statement a line, of 16 bytes or more: a guess that is
+		// right for most, and bounded by the input where its lines are blank
+		n = min(bytes.Count(p.lexer.input, []byte("\n")), len(p.lexer.input)/16) + 1
+	}
+	if len(d.stmts) == cap(d.stmts) {
+		d.stmts = slices.Grow(d.stmts, n)
+	}
+	if cap(p.slab)-len(p.slab) < len(keys) { // the keys read so far stay where their statements hold them
+		p.slab = make([]string, 0, max(n, len(keys)))
+	}
+	p.slab = append(p.slab, keys...)
+	d.stmts = d.stmts[:len(d.stmts)+1]
+	s := &d.stmts[len(d.stmts)-1]
+	s.start, s.end, s.key = start, p.last, slices.Clip(p.slab[len(p.slab)-len(keys):])
+	return s
 }
 
 // assignValue sets keys under scope to val, freezing val if it is an inline table
@@ -491,9 +529,6 @@ func (p *Parser) show(t Token) string {
 	}
 	return t.String()
 }
-
-// adjacent reports b starting where a ends
-func adjacent(a, b Token) bool { return b.Pos == a.End }
 
 // brief quotes s for an error, cut to 32 bytes: a literal can be megabytes
 func brief(s string) string {
