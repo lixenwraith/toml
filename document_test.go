@@ -1013,10 +1013,10 @@ func TestLineOfATextParseRefuses(t *testing.T) {
 }
 
 // TestRenameKeepsWhatAKeyHolds: a key renamed in its table changes its own text
-// alone, and a table every header and dotted key under it, where they stand; a key
-// that changes tables, or cannot stay, goes as Delete takes it and comes where Set
-// adds one, as written, with every comment Delete took: its run's a blank line
-// apart as they were, and above the statement where an inline table is at one end.
+// alone, and a table every header and dotted key under it, where they stand; what
+// cannot stay goes as Delete takes it and comes where Set adds one, as written,
+// with every comment Delete took, above the statement where an inline table is at
+// one end.
 func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 	for _, c := range []struct {
 		name, doc string
@@ -1089,6 +1089,18 @@ func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 		{"deeper in its inline table", "m = { a.b = 1, a.c = 0x2, e = {} } # m\n",
 			Key{"m", "a"}, Key{"m", "e", "into"},
 			"m = { e = { into.b = 1, into.c = 0x2 } } # m\n"},
+		{"out of an inline table, the tables it leaves empty", "m = { a.b.c = 1, x = 2 }\n",
+			Key{"m", "a", "b", "c"}, Key{"k"},
+			"m = { x = 2, a = { b = {} } }\nk = 1\n"},
+		{"a table under headers into an inline table", "n = { a = 1 } # n\n\n# about old\n[old] # h\n# about x\nx = 0x1 # x\n\n[old.sub]\ny = [\n  1, # one\n]\n[old.none]\n[old.none] # again\n# end\n\n[z]\nk = 1\n",
+			Key{"old"}, Key{"n", "t"},
+			"# about old\n# h\n# about x\n# x\n# again\n# end\nn = { a = 1, t.x = 0x1, t.sub.y = [\n  1, # one\n], t.none = {} } # n\n\n[z]\nk = 1\n"},
+		{"an array of tables into an inline table", "n = {}\n# first\n[[r]]\nx = 1\n[r.s]\ny = 2\n[[r.l]]\n[q]\n# second\n[[r]] # two\nz = 3\n",
+			Key{"r"}, Key{"n", "r"},
+			"# first\n# second\n# two\nn = { r = [{ x = 1, s.y = 2, l = [{}] }, { z = 3 }] }\n[q]\n"},
+		{"an empty table into an inline table over lines", "n = {\n  a = 1,\n}\n[old]\n",
+			Key{"old"}, Key{"n", "t"},
+			"n = {\n  a = 1,\n  t = {},\n}\n"},
 	} {
 		d, err := ParseDocument([]byte(c.doc))
 		if err != nil {
@@ -1104,9 +1116,9 @@ func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 }
 
 // TestRenameRefusesWhatItCannotName: a name the document holds or cannot hold, a key
-// under the other and a key toml cannot write are refused, whatever the document
-// sets; a key it does not set, one under an array among them, renames nothing.
-// The document stays as it was.
+// under the other and a key toml cannot write are refused, the faulty keys whatever
+// the document sets; a key it does not set, one under an array among them, renames
+// nothing. The document stays as it was.
 func TestRenameRefusesWhatItCannotName(t *testing.T) {
 	doc := "x = 1\nm = { a = [{ c = 1 }] }\n[t]\nk = 1\n[t.sub]\n[[arr]]\nn = 1\n"
 	d, err := ParseDocument([]byte(doc))
@@ -1129,7 +1141,6 @@ func TestRenameRefusesWhatItCannotName(t *testing.T) {
 		{Key{"t"}, Key{"x", "y"}, "key x.y is inside the value of x"},
 		{Key{"x"}, Key{"m", "a", "b"}, "key m.a.b is inside the value of m.a"},
 		{Key{"t"}, Key{"arr", "new"}, "key arr.new is under the array of tables arr"},
-		{Key{"t"}, Key{"m", "t"}, `edit refused: cannot extend inline table "m" at line 4`},
 		{Key{"none"}, Key{"new"}, ""},
 		{Key{"arr", "n"}, Key{"arr", "new"}, ""},
 		{Key{"m", "a", "b"}, Key{"new"}, ""},
@@ -1155,8 +1166,8 @@ func TestRenameRefusesWhatItCannotName(t *testing.T) {
 // FuzzDocument: ParseDocument takes what Parse takes, in its words, and keeps the
 // bytes. A key deleted is gone, a set that is taken reads as set, inside a value
 // too, and a value set to what it reads changes no byte; lines stay but where an
-// inline table held the key. A fill keeps each value, a path has a line exactly
-// where the tree holds it, and a rename moves one value and keeps every comment.
+// inline table held the key. A fill keeps each value, a path has a line where the
+// tree holds it, and a rename moves one value, loses no comment and comes back.
 func FuzzDocument(f *testing.F) {
 	for _, s := range []string{
 		settingsDoc,
@@ -1170,6 +1181,7 @@ func FuzzDocument(f *testing.F) {
 		"# a\na.b = 1 # b\n\n[p]\n# c\na.c = [\n  2, # two\n]\nq = { a.d = 3, \"e f\" = { g = 0x4 } }\n[p.a.h]\ni = 5\n\n# end\n",
 		"\ufeff\ufeffa = 1\n",
 		"m={b=1#\n,a=[{d=1}]}",
+		"n = { a = 1 } # n\n\n# old\n[old] # h\nx = 0x1 # x\n[old.sub]\ny = 2\n[[old.r]]\nz = 3\n[old.none]\n# end\n",
 	} {
 		f.Add([]byte(s))
 	}
@@ -1351,16 +1363,12 @@ func FuzzDocument(f *testing.F) {
 				inline := func(d *Document, k Key) bool { // a value written inline holds k
 					return slices.ContainsFunc(d.stmts, func(o statement) bool { return !o.header && len(o.path()) < len(k) && k.under(o.path()) })
 				}
-				// stuck reports a header at or under a, which has no way into the value b is inside
-				stuck := func(d *Document, a, b Key) bool {
-					return inline(d, b) && slices.ContainsFunc(d.stmts, func(o statement) bool { return o.header && o.key.under(a) })
-				}
 				ok, err := c.Rename(from, to)
 				if err != nil || !ok {
 					if string(c.Bytes()) != string(data) {
 						t.Fatalf("rename of %s to %s, %v, changed the document:\n%s", from, to, err, c.Bytes())
 					}
-					if err == nil || free && !stuck(d, from, to) {
+					if err == nil || free {
 						t.Fatalf("rename of %s to %s, which the document can hold: %t, %v", from, to, ok, err)
 					}
 					continue
@@ -1406,9 +1414,7 @@ func FuzzDocument(f *testing.F) {
 						t.Fatalf("rename of %s to %s: the comments of %s are %q, were %q:\n%s", from, to, k, now[k.String()], was[st.path().String()], c.Bytes())
 					}
 				}
-				if ok, err := c.Rename(to, from); err != nil && stuck(c, to, from) {
-					continue
-				} else if !ok || err != nil || !same(pruned(c.Tree()), pruned(tree)) || !slices.Equal(comments(c.Bytes()), comments(data)) {
+				if ok, err := c.Rename(to, from); !ok || err != nil || !same(pruned(c.Tree()), pruned(tree)) || !slices.Equal(comments(c.Bytes()), comments(data)) {
 					t.Fatalf("rename of %s to %s and back, %t, %v, reads otherwise:\n%s", from, to, ok, err, c.Bytes())
 				}
 			}
