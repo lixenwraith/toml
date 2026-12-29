@@ -264,6 +264,10 @@ func BenchmarkEdit(b *testing.B) {
 			_, err := d.Fill(newer)
 			return err
 		}},
+		{"Rename", func(d *Document) error {
+			_, err := d.Rename(Key{"play", "hud"}, Key{"audio", "hud"})
+			return err
+		}},
 	} {
 		b.Run(c.name, func(b *testing.B) {
 			b.ReportAllocs()

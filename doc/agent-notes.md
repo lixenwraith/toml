@@ -50,10 +50,10 @@ instead.
   collector's bulk barrier while it marks, which on one pinned core is most of
   an allocating benchmark.
 - The tests call unexported names (`statement.path()`, `d.stmts`, `d.inline`,
-  `d.foot`, `same`, `with`, `value`, `bom`, `Key.under`), and FuzzDocument keeps
-  `c.stmts` and `c.Tree()` across an edit: an edit makes a new Document's
-  slices and never rewrites the old ones. `Rename` reads the document as it
-  was, its statements and bytes, after its own edits.
+  `d.foot`, `same`, `with`, `value`, `bom`, `Key.under`, `reaches`), and
+  FuzzDocument keeps `c.stmts` and `c.Tree()` across an edit: an edit makes a
+  new Document's slices and never rewrites the old ones. `Rename` plans against
+  the document as it stands and changes nothing before its one parse.
 - A decode into a map destination names whichever fault the map ranges to
   first, so two runs of one binary disagree: compare such errors as sets.
 - `Delete` matches a key by its spelling, so a key holding a byte that is no
@@ -67,7 +67,8 @@ instead.
 - A statement's path leaves out the index of an array of tables, so one path
   names a key of every table of the array, which `Delete` relies on. Code that
   must name one value narrows the statements with `span`, as `Set` does, or
-  asks the tree first, as `Rename` does: `lookup` walks tables alone.
+  reads each table's statements from its header to the next, as `Rename` does:
+  `lookup` walks tables alone, `reaches` the tables of arrays too.
 - `Line` reads the grammar a second time (`finder`, parser.go), with each of
   Parse's refusals of the text: a rule added to the parser goes there too, and
   FuzzParse fails where one is missing. What Parse refuses for the keys alone
@@ -85,17 +86,33 @@ instead.
   ahead shows. The path is an argument of each method.
 - A dotted key respelled where it stands cannot name a place inside a value
   written inline: it is a `duplicate key` beside the table's own key, or
-  `cannot extend inline table`. `Rename` moves such a key into the value.
+  `cannot extend inline table`. `Rename` moves such a key, and a header, into
+  the value.
 - A key that leaves an inline table takes the lines above it and its line's
   end, unless it shares that line: `emit` hands them to the part beside it.
   What stands between its value and its comma, a comment where the comma is on
   a later line, goes with it always. `Rename` asks no rule which: it counts the
-  value's comments before and after the delete, less those inside a value that
-  moves, and carries that many of those it reads beside the key, the lines
-  above it and all from its value's end to its line's end.
-- FuzzDocument takes an error from a rename only where the tree cannot hold it
-  or a header would go inside an inline value. While it let every rename into an
-  inline table fail, the fault above went unseen. Mutated bytes seldom build
-  such layouts: write generated documents (dotted keys under headers, inline
-  tables in inline tables) to `testdata/fuzz/FuzzDocument` for a run, and try
-  every key against every name.
+  comments of each inline table it writes again, before and after, less those
+  inside a value that leaves, and carries that many of those it reads beside
+  the key, the lines above it and all from its value's end to its line's end.
+- `Delete` leaves `a = {}` where the last dotted key of a table goes from an
+  inline table: `missing` writes what the keys kept no longer set. `redo`
+  repeats that for the keys a rename takes out.
+- FuzzDocument takes an error from a rename only where `renamedTree`, the rule
+  on values, refuses. While it let every rename into an inline table fail, a
+  fault there went unseen. Mutated bytes seldom build such layouts: write
+  generated documents (dotted keys under headers, inline tables in inline
+  tables, arrays whose tables differ) to `testdata/fuzz/FuzzDocument` for a
+  run, and try every key against every name.
+- `place` is `find`'s rule kept for many keys in one pass: a change to where
+  `Set` adds a key goes to both. The property test outside the tree holds
+  them equal: where the last release renamed, every byte agrees.
+- `layout` takes a statement by its tokens, the last of them before its line's
+  end. `laid` hands it a laid-out statement's end less the newline.
+- `replace` keeps the text an edit built, clipped, and copies it only to take a
+  CRLF out: `Bytes` has no capacity past its length. The property test outside
+  the tree compares capacities too, and the release's copy had the allocator's
+  rounding: there `Bytes` is compared by content.
+- A struct holding a pointer beside a field that reaches the heap takes the
+  pointer's target there: `scene` held the plan, an allocation a rename. The
+  plan holds its Document so: one a caller keeps by value moves to the heap.

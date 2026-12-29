@@ -196,21 +196,34 @@ split at the widest gap.
   - A key that changes tables moves. It goes as `Delete` takes it, its table
     staying as `Delete` leaves one, and comes where `Set` adds a key the document
     lacks, as it was written. A key of a renamed table moves so too where it
-    cannot stay: a dotted key under a header that is not the new name's, and any
-    key when the new name is inside a table written inline.
+    cannot stay, each in turn: a dotted key under a header that is not the new
+    name's, and every statement when the new name is inside a table written
+    inline.
+  - A table written inline takes a table whole, as its last keys, dotted from
+    it: each key with its value as written, a table that sets no key as `{}`,
+    and an array of tables, where its first header stood, as an array of inline
+    tables, which `Tree` then holds as `[]any`. `[old]` with `x = 1` and
+    `[old.sub]` with `y = 2`, renamed `n.t`, give `n = { t.x = 1, t.sub.y = 2 }`.
   - A move loses no comment. What `Delete` takes with the key comes with it: the
     comments that are its own, and where its run goes whole the run's, above and
     below, in their order and a blank line apart as they were. Into a table
-    written inline the value goes alone, as its last key, and those comments
-    become lines above the statement that writes the table; out of one the key
-    becomes a statement under the comments the table dropped with it.
-  - It refuses, the document unchanged: a new name the document sets; one under
-    a value that is no table, an array of tables among them; a key under the
-    other; a part toml cannot write; and a header at or under the key when the
-    new name is inside a table written inline, where no header can go. A key
-    under an array has no `Key` to name it, and renames nothing.
-  - What stays where it stands is one parse; a move is one for the delete and
-    one for each key moved.
+    written inline the values go alone, and those comments become lines above
+    the statement that writes the table, in the document's order; out of one the
+    key becomes a statement under the comments the table dropped with it.
+  - A key under an array, of tables under `[[headers]]` or of inline tables, is
+    that key of every table of the array: `Rename(Key{"hosts", "addr"},
+    Key{"hosts", "name"})` renames it in each table that sets it, by these rules
+    within that table. The new name is under the same array: a key neither
+    leaves an array nor enters one.
+  - It refuses, the document unchanged: a new name any table sets, even a
+    table of the array that does not set the key; one under a value that is no
+    table, in a table that sets the key; a key under an array the other is not
+    under; a key under the other; a part toml cannot write.
+  - The rename back gives the values back, not every byte: comments that went
+    above an inline table's statement stay there, a table that went into one
+    comes back under a header, and its arrays of tables written inline.
+  - Any rename is one parse: what it cuts and what it writes where it stands
+    are one text, the keys that move are placed in it, and the result is parsed.
 - `Line` gives the 1-based line on which the document writes what a path names,
   0 where it writes no such thing. A step is a key, a string, or an int, the
   index of an array's element or of a table of an array of tables, as
