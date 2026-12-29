@@ -1016,7 +1016,7 @@ func TestLineOfATextParseRefuses(t *testing.T) {
 // alone, and a table every header and dotted key under it, where they stand; what
 // cannot stay goes as Delete takes it and comes where Set adds one, as written,
 // with every comment Delete took, above the statement where an inline table is at
-// one end.
+// one end; a key under an array so in each table that sets it.
 func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 	for _, c := range []struct {
 		name, doc string
@@ -1101,6 +1101,30 @@ func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 		{"an empty table into an inline table over lines", "n = {\n  a = 1,\n}\n[old]\n",
 			Key{"old"}, Key{"n", "t"},
 			"n = {\n  a = 1,\n  t = {},\n}\n"},
+		{"in every table of an array", "[[hosts]]\n# first\naddr = \"a\" # a\nport = 1\n\n[[hosts]]\nport = 2\n\n[[ hosts ]]\naddr = \"c\"\n",
+			Key{"hosts", "addr"}, Key{"hosts", "name"},
+			"[[hosts]]\n# first\nname = \"a\" # a\nport = 1\n\n[[hosts]]\nport = 2\n\n[[ hosts ]]\nname = \"c\"\n"},
+		{"a table in every table of an array", "[[hosts]]\n[hosts.net]\nx = 1\n[[hosts.net.r]]\n[[hosts]]\nnet.x = 2\n[[hosts]]\nnet = { x = 3 }\n",
+			Key{"hosts", "net"}, Key{"hosts", "lan"},
+			"[[hosts]]\n[hosts.lan]\nx = 1\n[[hosts.lan.r]]\n[[hosts]]\nlan.x = 2\n[[hosts]]\nlan = { x = 3 }\n"},
+		{"to another table of each table of an array", "[[hosts]]\naddr = \"a\" # a\n[hosts.net]\nx = 1\n\n# second\n[[hosts]]\n# b's\naddr = \"b\"\n\n[[hosts]]\nport = 3\n[other]\nk = 1\n",
+			Key{"hosts", "addr"}, Key{"hosts", "net", "addr"},
+			"[[hosts]]\n[hosts.net]\nx = 1\naddr = \"a\" # a\n\n# second\n[[hosts]]\n\n[hosts.net]\n# b's\naddr = \"b\"\n\n[[hosts]]\nport = 3\n[other]\nk = 1\n"},
+		{"into an inline table of each table of an array", "[[hosts]]\naddr = \"a\" # a\nnet = { x = 1 }\n[[hosts]]\nnet = {}\n# b\naddr = \"b\"\n",
+			Key{"hosts", "addr"}, Key{"hosts", "net", "addr"},
+			"[[hosts]]\n# a\nnet = { x = 1, addr = \"a\" }\n[[hosts]]\n# b\nnet = { addr = \"b\" }\n"},
+		{"under an array in an array", "[[a]]\n[[a.b]]\nk = 1\n[[a.b]]\nk = 2\n[[a]]\n[[a.b]]\nj = 3\n[[a.b]]\nk = 4\n",
+			Key{"a", "b", "k"}, Key{"a", "b", "n"},
+			"[[a]]\n[[a.b]]\nn = 1\n[[a.b]]\nn = 2\n[[a]]\n[[a.b]]\nj = 3\n[[a.b]]\nn = 4\n"},
+		{"in every table of an array written inline", "hosts = [{ addr = \"a\", port = 1 }, { port = 2 }, [{ addr = \"c\" }], 3] # h\n",
+			Key{"hosts", "addr"}, Key{"hosts", "name"},
+			"hosts = [{ name = \"a\", port = 1 }, { port = 2 }, [{ name = \"c\" }], 3] # h\n"},
+		{"to another table of each table of an array written inline", "hosts = [\n  # first\n  { addr = \"a\", net = { x = 1 } }, # one\n  { net.x = 2,\n    # b's\n    addr = \"b\", # b\n  },\n  { addr = \"c\" },\n]\n",
+			Key{"hosts", "addr"}, Key{"hosts", "net", "addr"},
+			"hosts = [\n  # first\n  { net = { x = 1, addr = \"a\" } }, # one\n  { net.x = 2,\n    # b's\n    net.addr = \"b\", # b\n  },\n  { net.addr = \"c\" },\n]\n"},
+		{"out of a table of each table of an array written inline", "m = { l = [{ a.b = 1 }, { a.b = 2, a.c = 3 }, { a = { b = 4 } }] }\n",
+			Key{"m", "l", "a", "b"}, Key{"m", "l", "b"},
+			"m = { l = [{ b = 1 }, { b = 2, a.c = 3 }, { a = {}, b = 4 }] }\n"},
 	} {
 		d, err := ParseDocument([]byte(c.doc))
 		if err != nil {
@@ -1115,12 +1139,12 @@ func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 	}
 }
 
-// TestRenameRefusesWhatItCannotName: a name the document holds or cannot hold, a key
-// under the other and a key toml cannot write are refused, the faulty keys whatever
-// the document sets; a key it does not set, one under an array among them, renames
-// nothing. The document stays as it was.
+// TestRenameRefusesWhatItCannotName: a name the document holds or cannot hold, in a
+// table of an array too, a key under an array the other is not under, a key under
+// the other and a key toml cannot write are refused, the faulty keys whatever the
+// document sets; a key no table sets renames nothing. The document stays as it was.
 func TestRenameRefusesWhatItCannotName(t *testing.T) {
-	doc := "x = 1\nm = { a = [{ c = 1 }] }\n[t]\nk = 1\n[t.sub]\n[[arr]]\nn = 1\n"
+	doc := "x = 1\nm = { a = [{ c = 1 }] }\n[t]\nk = 1\n[t.sub]\n[[arr]]\nn = 1\n[[arr]]\nm = 2\nl = [{ p = 1 }]\n"
 	d, err := ParseDocument([]byte(doc))
 	if err != nil {
 		t.Fatal(err)
@@ -1141,8 +1165,13 @@ func TestRenameRefusesWhatItCannotName(t *testing.T) {
 		{Key{"t"}, Key{"x", "y"}, "key x.y is inside the value of x"},
 		{Key{"x"}, Key{"m", "a", "b"}, "key m.a.b is inside the value of m.a"},
 		{Key{"t"}, Key{"arr", "new"}, "key arr.new is under the array of tables arr"},
+		{Key{"arr", "n"}, Key{"n"}, "key arr.n is under the array of tables arr"},
+		{Key{"m", "a", "c"}, Key{"c"}, "key m.a.c is under the array m.a"},
+		{Key{"arr", "n"}, Key{"arr", "m"}, "key arr.m is already set"},
+		{Key{"arr", "n"}, Key{"arr", "l", "p"}, "key arr.l.p is already set"},
+		{Key{"arr", "l", "p"}, Key{"arr", "m", "p"}, "key arr.m.p is inside the value of arr.m"},
 		{Key{"none"}, Key{"new"}, ""},
-		{Key{"arr", "n"}, Key{"arr", "new"}, ""},
+		{Key{"arr", "none"}, Key{"new"}, ""},
 		{Key{"m", "a", "b"}, Key{"new"}, ""},
 	} {
 		ok, err := d.Rename(c.from, c.to)
@@ -1167,7 +1196,7 @@ func TestRenameRefusesWhatItCannotName(t *testing.T) {
 // bytes. A key deleted is gone, a set that is taken reads as set, inside a value
 // too, and a value set to what it reads changes no byte; lines stay but where an
 // inline table held the key. A fill keeps each value, a path has a line where the
-// tree holds it, and a rename moves one value, loses no comment and comes back.
+// tree holds it, and a rename reads as its rule says, loses no comment, comes back.
 func FuzzDocument(f *testing.F) {
 	for _, s := range []string{
 		settingsDoc,
@@ -1182,6 +1211,7 @@ func FuzzDocument(f *testing.F) {
 		"\ufeff\ufeffa = 1\n",
 		"m={b=1#\n,a=[{d=1}]}",
 		"n = { a = 1 } # n\n\n# old\n[old] # h\nx = 0x1 # x\n[old.sub]\ny = 2\n[[old.r]]\nz = 3\n[old.none]\n# end\n",
+		"[[h]]\n# a\naddr = \"a\" # a\n[h.net]\nx = 1\n\n[[h]]\nnet = { x = 2 }\naddr = \"b\"\nl = [{ addr = 1, p.q = 2 }, [{ p = { q = 3 } }]]\n",
 	} {
 		f.Add([]byte(s))
 	}
@@ -1338,7 +1368,7 @@ func FuzzDocument(f *testing.F) {
 			}
 		}
 		// a few keys, each to a few names: every rename parses the document again
-		keys := tableKeys(tree, nil, nil)
+		keys := reachedKeys(tree, nil, nil)
 		few := func(n int) []Key {
 			var out []Key
 			for i := 0; i < len(keys); i += max(len(keys)/n, 1) {
@@ -1354,10 +1384,8 @@ func FuzzDocument(f *testing.F) {
 			}
 			for _, to := range names {
 				c, _ := ParseDocument(data)
-				v, _ := lookup(tree, from)
-				less, _ := without(tree, from)
-				want, free := with(less, to, v) // the tree as a rename leaves it, where it has a way to
-				if _, set := lookup(tree, to); set || to.under(from) || from.under(to) {
+				want, free := renamedTree(tree, from, to) // the tree as a rename leaves it, where it has a way to
+				if reaches(tree, to) || to.under(from) || from.under(to) {
 					free = false
 				}
 				inline := func(d *Document, k Key) bool { // a value written inline holds k
@@ -1373,8 +1401,7 @@ func FuzzDocument(f *testing.F) {
 					}
 					continue
 				}
-				got, held := lookup(c.Tree(), to)
-				if _, still := lookup(c.Tree(), from); !free || !held || still || !same(got, v) || !same(pruned(c.Tree()), pruned(want.(map[string]any))) {
+				if !free || !same(pruned(c.Tree()), pruned(want)) {
 					t.Fatalf("rename of %s to %s reads otherwise:\n%s", from, to, c.Bytes())
 				}
 				if len(from) == len(to) && slices.Equal(from[:len(from)-1], to[:len(to)-1]) {
@@ -1392,8 +1419,9 @@ func FuzzDocument(f *testing.F) {
 							n, at = n+1, at || i == Line(data, path...)-1
 						}
 					}
+					v, plain := lookup(tree, from) // no array on its way: one key, on the line Line gives
 					_, table := v.(map[string]any)
-					if _, tables := v.([]map[string]any); !at || n > 1 && !table && !tables {
+					if _, tables := v.([]map[string]any); plain && (!at || n > 1 && !table && !tables) {
 						t.Fatalf("rename of %s to %s, in its table, wrote %d lines, that of %s among them is %t:\n%s", from, to, n, from, at, c.Bytes())
 					}
 				}
@@ -1406,16 +1434,45 @@ func FuzzDocument(f *testing.F) {
 					if k.under(from) {
 						k = slices.Concat(to, k[len(from):])
 					}
-					// a key gone into an inline table has its comments above the table's statement
-					if len(now[k.String()]) == 0 && inline(c, k) || !st.header && len(k) < len(to) && to.under(k) {
+					// a key gone into an inline table has its comments above the table's statement,
+					// and one that a table of an array wrote inline has left it for a statement
+					if inline(c, k) || inline(d, st.path()) || !st.header && len(k) < len(to) && to.under(k) {
 						continue
 					}
-					if !slices.Equal(was[st.path().String()], now[k.String()]) {
+					held, kept := now[k.String()], true // in order: a table of an array may gain a header another has
+					for _, own := range was[st.path().String()] {
+						i := slices.Index(held, own)
+						if kept = kept && i >= 0; kept {
+							held = held[i+1:]
+						}
+					}
+					if !kept {
 						t.Fatalf("rename of %s to %s: the comments of %s are %q, were %q:\n%s", from, to, k, now[k.String()], was[st.path().String()], c.Bytes())
 					}
 				}
 				if ok, err := c.Rename(to, from); !ok || err != nil || !same(pruned(c.Tree()), pruned(tree)) || !slices.Equal(comments(c.Bytes()), comments(data)) {
 					t.Fatalf("rename of %s to %s and back, %t, %v, reads otherwise:\n%s", from, to, ok, err, c.Bytes())
+				}
+			}
+		}
+		// a tree its caller changed misleads a rename, which then parses or changes no byte
+		for _, name := range slices.Sorted(maps.Keys(tree))[:min(len(tree), 3)] {
+			for _, from := range few(2) {
+				c, _ := ParseDocument(data)
+				switch v := c.Tree()[name].(type) {
+				case []map[string]any:
+					c.Tree()[name] = v[1:]
+				case map[string]any:
+					c.Tree()[name] = int64(7)
+				default:
+					delete(c.Tree(), name)
+				}
+				for _, to := range []Key{{name, "into"}, slices.Concat(from[:len(from)-1], Key{"renamed"})} {
+					before := string(c.Bytes())
+					ok, _ := c.Rename(from, to)
+					if again, err := ParseDocument(c.Bytes()); err != nil || !ok && string(c.Bytes()) != before || string(again.Bytes()) != string(c.Bytes()) {
+						t.Fatalf("rename of %s to %s, %s changed in the tree, %t, left what does not parse or changed it: %v\n%s", from, to, name, ok, err, c.Bytes())
+					}
 				}
 			}
 		}
@@ -1490,29 +1547,81 @@ func lineWrites(line string, step, v any) bool {
 	return false
 }
 
-// tableKeys adds every key reached through tables alone, a table's before those
-// under it
-func tableKeys(m map[string]any, at Key, out []Key) []Key {
-	for _, k := range slices.Sorted(maps.Keys(m)) {
-		out = append(out, append(slices.Clip(at), k))
-		if sub, ok := m[k].(map[string]any); ok {
-			out = tableKeys(sub, out[len(out)-1], out)
+// reachedKeys adds every key reached through tables and the tables of arrays, with
+// no index, each once, a table's before those under it
+func reachedKeys(v any, at Key, out []Key) []Key {
+	if list, ok := elements(v); ok {
+		for _, e := range list {
+			out = reachedKeys(e, at, out)
 		}
+	}
+	m, _ := v.(map[string]any)
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		key := append(slices.Clip(at), k)
+		if !slices.ContainsFunc(out, func(o Key) bool { return slices.Equal(o, key) }) {
+			out = append(out, key)
+		}
+		out = reachedKeys(m[k], key, out)
 	}
 	return out
 }
 
-// pruned is a table less each table under it that holds nothing: what a key
-// that left its table may leave of it
-func pruned(m map[string]any) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		if sub, ok := v.(map[string]any); ok {
-			if sub = pruned(sub); len(sub) > 0 {
-				out[k] = sub
+// renamedTree is v with from named to by Rename's rule on values: in each table of
+// an array on from's way, to under that array too; false where the rule refuses,
+// for a name a table sets or cannot hold, or one out of an array a table sets from in
+func renamedTree(v any, from, to Key) (any, bool) {
+	if list, ok := elements(v); ok {
+		out := make([]any, len(list))
+		for i, e := range list {
+			if out[i], ok = renamedTree(e, from, to); !ok {
+				return nil, false
 			}
-		} else {
-			out[k] = v
+		}
+		return out, true
+	}
+	t, ok := v.(map[string]any)
+	if _, set := lookup(v, to); set || !ok {
+		return v, !set
+	}
+	var cur any = t
+	for k := range from {
+		if _, array := elements(cur); array {
+			if len(to) <= k || !slices.Equal(to[:k], from[:k]) {
+				return v, !reaches(cur, from[k:])
+			}
+			list, ok := renamedTree(cur, from[k:], to[k:])
+			if !ok {
+				return nil, false
+			}
+			return with(t, from[:k], list)
+		}
+		m, _ := cur.(map[string]any)
+		if cur = m[from[k]]; cur == nil {
+			return v, true
+		}
+	}
+	less, _ := without(t, from)
+	return with(less, to, cur)
+}
+
+// pruned is v less each table under it that holds nothing: what a key that left
+// its table may leave of it
+func pruned(v any) any {
+	if list, ok := elements(v); ok {
+		out := make([]any, len(list))
+		for i, e := range list {
+			out[i] = pruned(e)
+		}
+		return out
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	out := make(map[string]any, len(m))
+	for k, e := range m {
+		if sub, table := pruned(e).(map[string]any); !table || len(sub) > 0 {
+			out[k] = pruned(e)
 		}
 	}
 	return out

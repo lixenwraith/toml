@@ -1779,8 +1779,9 @@ func (d *Document) lines(s statement, key Key) []byte {
 
 // Rename gives what from names, a key, a table or a key of an inline table, the
 // name to, its value as written, and loses no comment: where it stands, else as
-// Delete takes it and where Set adds one, in a table written inline too. It
-// reports whether the document set from, and refuses a to it cannot hold.
+// Delete takes it and where Set adds one, in a table written inline too. A key
+// under an array is renamed in each table that sets it, to under that array: a to
+// any table sets is refused, nothing changed. It reports whether from was set.
 func (d *Document) Rename(from, to Key) (bool, error) {
 	if len(from) == 0 || len(to) == 0 {
 		return false, fmt.Errorf("two keys are needed")
@@ -1796,34 +1797,37 @@ func (d *Document) Rename(from, to Key) (bool, error) {
 	case from.under(to):
 		return false, fmt.Errorf("key %s is under key %s", from, to)
 	}
-	if _, held := lookup(d.tree, from); !held {
-		return false, nil
-	}
-	var cur any = d.tree
-	for n, k := range to {
-		m, ok := cur.(map[string]any)
-		if _, tables := cur.([]map[string]any); tables {
-			return false, fmt.Errorf("key %s is under the array of tables %s", to, to[:n])
-		} else if !ok {
-			return false, fmt.Errorf("key %s is inside the value of %s", to, to[:n])
-		}
-		if cur, ok = m[k]; !ok {
-			break
-		} else if n == len(to)-1 {
-			return false, fmt.Errorf("key %s is already set", to)
-		}
-	}
 	r := renaming{d: d, from: from, to: to}
 	for from[r.c] == to[r.c] {
 		r.c++
 	}
-	if err := r.among(); err != nil || !r.some {
+	if err := r.within(nil, 0, len(d.stmts), d.tree, 0); err != nil || !r.some {
 		return false, err
+	}
+	if reaches(d.tree, to) { // in a table of an array another key of the array leads to
+		return false, fmt.Errorf("key %s is already set", to)
 	}
 	if err := r.write(); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// reaches reports v holds key: in a table, or in a table of an array on the way
+func reaches(v any, key Key) bool {
+	if len(key) == 0 {
+		return true
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		sub, ok := x[key[0]]
+		return ok && reaches(sub, key[1:])
+	case []map[string]any:
+		return slices.ContainsFunc(x, func(e map[string]any) bool { return reaches(e, key) })
+	case []any:
+		return slices.ContainsFunc(x, func(e any) bool { return reaches(e, key) })
+	}
+	return false
 }
 
 // renaming is one Rename, planned against the document as it stands: c parts from
@@ -1839,7 +1843,7 @@ type renaming struct {
 	edits    []edit
 	gone     []bool
 	above    []above
-	moves    []moved
+	groups   []moving
 	unit     int // the run with last asked of, 1 more than its index, and whether it goes whole
 	whole    bool
 }
@@ -1856,6 +1860,13 @@ type above struct {
 	stmts []int
 }
 
+// moving is the keys that move among the statements of the table w names, one of an
+// array of tables, or of the document for none
+type moving struct {
+	w    where
+	keys []moved
+}
+
 // moved is a key Rename writes anew among the statements, as key: the statement at
 // stmt with what goes with it, or for -1 a key of an inline table, its value under
 // notes, the comments that table dropped with it
@@ -1866,11 +1877,84 @@ type moved struct {
 	notes [][2]int
 }
 
-// scene is the rename among the statements. src and dst are the statements whose
-// values, written inline, hold from and to, -1 for none; home is the inline table
-// of dst's value that writes to, as rest.
+// within plans the rename among the statements lo to hi, which write the table t
+// that n parts of from name: the document, or the table of an array of tables w
+// names. Each table of an array on from's way is read, and to names a key of it.
+func (r *renaming) within(w where, lo, hi int, t map[string]any, n int) error {
+	from, to := r.from, r.to
+	var (
+		cur  any = t
+		set      = true
+		list     = -1 // the parts of from naming an array on its way, under headers or inline
+		tabs []map[string]any
+	)
+	for k := n; k < len(from) && set && list < 0; k++ {
+		switch x := cur.(type) {
+		case map[string]any:
+			cur, set = x[from[k]]
+		case []map[string]any:
+			list, tabs = k, x
+		case []any:
+			list = k
+		default:
+			set = false
+		}
+	}
+	if !set || list > r.c && !reaches(cur, from[list:]) { // no table of an array to is not under sets it
+		return nil
+	}
+	var blocked error
+	cur = t
+	for k := n; k < len(to); k++ {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			if _, headed := cur.([]map[string]any); k == list && k <= r.c {
+				break // an array from is under too: each of its tables is read
+			} else if headed {
+				blocked = fmt.Errorf("key %s is under the array of tables %s", to, to[:k])
+			} else {
+				blocked = fmt.Errorf("key %s is inside the value of %s", to, to[:k])
+			}
+			break
+		}
+		if cur, ok = m[to[k]]; !ok {
+			break
+		} else if k == len(to)-1 {
+			return fmt.Errorf("key %s is already set", to)
+		}
+	}
+	switch {
+	case tabs == nil:
+		return r.among(w, lo, hi, blocked)
+	case blocked != nil:
+		return blocked
+	case r.c < list:
+		return fmt.Errorf("key %s is under the array of tables %s", from, from[:list])
+	}
+	tab, own := 0, -1 // the table read, and its header
+	for i := lo; i <= hi; i++ {
+		if i < hi {
+			if s := &r.d.stmts[i]; !s.header || !s.array || !slices.Equal(s.key, from[:list]) {
+				continue
+			}
+		}
+		if own >= 0 && tab < len(tabs) {
+			if err := r.within(append(slices.Clip(w), nth{from[:list], tab}), own, i, tabs[tab], list); err != nil {
+				return err
+			}
+			tab++
+		}
+		own = i
+	}
+	return nil
+}
+
+// scene is the rename among the statements of one table. src and dst are the
+// statements whose values, written inline, hold from and to, -1 for none; home is
+// the inline table of dst's value that writes to, as rest.
 type scene struct {
 	src, dst int
+	blocked  error
 	held     *shape // src's value
 	home     *shape
 	rest     Key
@@ -1879,12 +1963,14 @@ type scene struct {
 	moves    []moved
 }
 
-// among plans the rename among the statements
-func (r *renaming) among() error {
+// among plans the rename among the statements lo to hi, the table w names, with no
+// array of tables under headers left on from's way. blocked is why to has no place
+// there, for when from is set.
+func (r *renaming) among(w where, lo, hi int, blocked error) error {
 	d, from, to := r.d, r.from, r.to
-	sc := scene{src: -1, dst: -1}
+	sc := scene{src: -1, dst: -1, blocked: blocked}
 	var named []int // the statements at or under from
-	for i := range d.stmts {
+	for i := lo; i < hi; i++ {
 		s := &d.stmts[i]
 		var buf [8]string
 		p := s.pathIn(buf[:0])
@@ -1900,6 +1986,8 @@ func (r *renaming) among() error {
 	}
 	switch {
 	case len(named) == 0:
+	case blocked != nil:
+		return blocked
 	case sc.dst >= 0: // nothing stays beside a value written inline: all goes into it
 		if err := r.aim(&sc); err != nil {
 			return err
@@ -1931,7 +2019,7 @@ func (r *renaming) among() error {
 		s := &d.stmts[sc.src]
 		value, base := d.shapeOf(s.value[0]), len(s.scope)+len(s.key)
 		sc.held = &value
-		if err := r.inside(&sc, &value, base); err != nil {
+		if err := r.enter(&sc, &value, base, &value, base); err != nil {
 			return err
 		}
 	}
@@ -1941,7 +2029,9 @@ func (r *renaming) among() error {
 	if len(sc.notes) > 0 {
 		r.edits = append(r.edits, edit{d.stmts[sc.dst].start, d.stmts[sc.dst].start, sc.notes})
 	}
-	r.moves = sc.moves
+	if len(sc.moves) > 0 {
+		r.groups = append(r.groups, moving{w, sc.moves})
+	}
 	return nil
 }
 
@@ -1985,9 +2075,10 @@ func (r *renaming) room(root *shape, rooted int) (*shape, Key, error) {
 	return home, rest, nil
 }
 
-// inside plans the rename in the inline table s of src's value, which base parts
-// of from name
-func (r *renaming) inside(sc *scene, s *shape, base int) error {
+// inside plans the rename in the inline table s, which base parts of from name.
+// root is the table to is read from, rooted parts in: the statement's value, or the
+// table of an array s is in, where to names a key of the same table.
+func (r *renaming) inside(sc *scene, s *shape, base int, root *shape, rooted int) error {
 	d, from, to := r.d, r.from, r.to
 	rest := from[base:]
 	var named []*part
@@ -1995,12 +2086,17 @@ func (r *renaming) inside(sc *scene, s *shape, base int) error {
 		switch p := &s.parts[i]; {
 		case p.key.under(rest):
 			named = append(named, p)
-		case rest.under(p.key) && p.value.open == '{':
-			return r.inside(sc, &p.value, base+len(p.key))
+		case rest.under(p.key):
+			return r.enter(sc, &p.value, base+len(p.key), root, rooted)
 		}
 	}
-	if len(named) == 0 {
+	switch {
+	case len(named) == 0:
 		return nil
+	case sc.blocked != nil:
+		return sc.blocked
+	case r.c < rooted && root != sc.held:
+		return fmt.Errorf("key %s is under the array %s", from, from[:rooted])
 	}
 	r.some = true
 	var (
@@ -2008,9 +2104,9 @@ func (r *renaming) inside(sc *scene, s *shape, base int) error {
 		trest Key
 		lost  map[string]int // the comments the tables written again drop, by their text
 	)
-	if sc.src == sc.dst {
+	if r.c >= rooted {
 		var err error
-		if home, trest, err = r.room(sc.held, len(d.stmts[sc.src].scope)+len(d.stmts[sc.src].key)); err != nil {
+		if home, trest, err = r.room(root, rooted); err != nil {
 			return err
 		} else if home == s {
 			for _, p := range named {
@@ -2085,6 +2181,21 @@ func (r *renaming) inside(sc *scene, s *shape, base int) error {
 		if home == nil {
 			key := slices.Concat(sc.rest, p.key[len(rest):])
 			sc.adds = append(sc.adds, slot{i: -1, text: slices.Concat([]byte(key.String()+" = "), d.data[value[0]:value[1]])})
+		}
+	}
+	return nil
+}
+
+// enter plans the rename in the value v, which base parts of from name: an inline
+// table, or an array, in every table of it
+func (r *renaming) enter(sc *scene, v *shape, base int, root *shape, rooted int) error {
+	if v.open == '{' {
+		return r.inside(sc, v, base, root, rooted)
+	}
+	for i := range v.parts {
+		e := &v.parts[i].value
+		if err := r.enter(sc, e, base, e, base); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2243,10 +2354,12 @@ func (r *renaming) write() error {
 	if err := d.replace(out); err != nil {
 		return err
 	}
-	for k := range r.moves {
-		if err := r.put(d, &r.moves[k]); err != nil {
-			*d = was
-			return err
+	for _, g := range r.groups {
+		for k := range g.keys {
+			if err := r.put(d, g.w, &g.keys[k]); err != nil {
+				*d = was
+				return err
+			}
 		}
 	}
 	return nil
@@ -2254,8 +2367,8 @@ func (r *renaming) write() error {
 
 // put writes m into d, the document the plan's edits left, where Set adds a key it
 // lacks: a statement's run's comments a blank line apart, as they were
-func (r *renaming) put(d *Document, m *moved) error {
-	pl, err := d.find(nil, m.key)
+func (r *renaming) put(d *Document, w where, m *moved) error {
+	pl, err := d.find(w, m.key)
 	if err != nil {
 		return err
 	}
