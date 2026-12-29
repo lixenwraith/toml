@@ -1322,25 +1322,34 @@ func (d *Document) find(w where, key Key) (place, error) {
 			}
 		}
 	}
-	switch {
-	case pl.at >= 0:
-	case last >= 0: // a table the one w names lacks goes below its last statement
-		if sp, ok := d.after(last); ok {
-			pl.spot = sp
-		} else {
-			pl.spot = d.apart(d.stmts[last].end)
-		}
-		pl.scope, pl.head = parent, pl.head+"["+parent.String()+"]\n"
-	case len(parent) == 0 && len(d.units) > 0: // a blank line keeps the table's comments its own
-		pl.at, pl.foot = d.units[0].start, "\n"
-	case len(parent) == 0:
-		pl.spot = d.newTable()
-		pl.spot.table = false
-	default:
-		pl.spot = d.newTable()
-		pl.scope, pl.head = parent, pl.head+"["+parent.String()+"]\n"
+	if pl.at < 0 {
+		pl.spot = d.lacking(parent, last)
 	}
 	return pl, nil
+}
+
+// lacking is the spot for a key of the table parent, which no statement writes a key
+// of: under a header of its own, below last, the last statement of the table of an
+// array it is in, or where a new table goes; a root key above the first table
+func (d *Document) lacking(parent Key, last int) spot {
+	var sp spot
+	switch {
+	case last >= 0:
+		var ok bool
+		if sp, ok = d.after(last); !ok {
+			sp = d.apart(d.stmts[last].end)
+		}
+	case len(parent) == 0 && len(d.units) > 0: // a blank line keeps the table's comments its own
+		return spot{at: d.units[0].start, foot: "\n"}
+	case len(parent) == 0:
+		sp = d.newTable()
+		sp.table = false
+		return sp
+	default:
+		sp = d.newTable()
+	}
+	sp.scope, sp.head = parent, sp.head+"["+parent.String()+"]\n"
+	return sp
 }
 
 // newTable is the spot a table the document lacks goes in: above the file's
@@ -1510,8 +1519,11 @@ func (d *Document) splice(ins []*insertion) error {
 		return 2 * in.at
 	}
 	slices.SortStableFunc(ins, func(a, b *insertion) int { return cmp.Compare(order(a), order(b)) })
-	var out []byte
-	from := 0
+	from, n := 0, len(d.data)
+	for _, in := range ins {
+		n += len(in.head) + len(in.lines) + len(in.foot) + 1
+	}
+	out := make([]byte, 0, n)
 	for _, in := range ins {
 		out = append(out, d.data[from:in.at]...)
 		if from = in.at; len(out) > 0 && out[len(out)-1] != '\n' {
@@ -1801,7 +1813,7 @@ func (d *Document) Rename(from, to Key) (bool, error) {
 	for from[r.c] == to[r.c] {
 		r.c++
 	}
-	if err := r.within(nil, 0, len(d.stmts), d.tree, 0); err != nil || !r.some {
+	if err := r.within(0, len(d.stmts), d.tree, 0); err != nil || !r.some {
 		return false, err
 	}
 	if reaches(d.tree, to) { // in a table of an array another key of the array leads to
@@ -1841,6 +1853,7 @@ type renaming struct {
 	name     []byte // to past the parts it shares with from, as a key is written
 	some     bool   // the document sets from
 	edits    []edit
+	stays    []int // the statements renamed where they stand
 	gone     []bool
 	above    []above
 	groups   []moving
@@ -1860,11 +1873,12 @@ type above struct {
 	stmts []int
 }
 
-// moving is the keys that move among the statements of the table w names, one of an
-// array of tables, or of the document for none
+// moving is the keys that move among the statements lo to hi, which write one table
+// of the array of tables list, or the document for none
 type moving struct {
-	w    where
-	keys []moved
+	lo, hi int
+	list   Key
+	keys   []moved
 }
 
 // moved is a key Rename writes anew among the statements, as key: the statement at
@@ -1878,9 +1892,9 @@ type moved struct {
 }
 
 // within plans the rename among the statements lo to hi, which write the table t
-// that n parts of from name: the document, or the table of an array of tables w
-// names. Each table of an array on from's way is read, and to names a key of it.
-func (r *renaming) within(w where, lo, hi int, t map[string]any, n int) error {
+// that n parts of from name: the document, or one table of an array of tables.
+// Each table of an array on from's way is read, and to names a key of the same one.
+func (r *renaming) within(lo, hi int, t map[string]any, n int) error {
 	from, to := r.from, r.to
 	var (
 		cur  any = t
@@ -1925,7 +1939,7 @@ func (r *renaming) within(w where, lo, hi int, t map[string]any, n int) error {
 	}
 	switch {
 	case tabs == nil:
-		return r.among(w, lo, hi, blocked)
+		return r.among(lo, hi, n, blocked)
 	case blocked != nil:
 		return blocked
 	case r.c < list:
@@ -1939,7 +1953,7 @@ func (r *renaming) within(w where, lo, hi int, t map[string]any, n int) error {
 			}
 		}
 		if own >= 0 && tab < len(tabs) {
-			if err := r.within(append(slices.Clip(w), nth{from[:list], tab}), own, i, tabs[tab], list); err != nil {
+			if err := r.within(own, i, tabs[tab], list); err != nil {
 				return err
 			}
 			tab++
@@ -1963,10 +1977,10 @@ type scene struct {
 	moves    []moved
 }
 
-// among plans the rename among the statements lo to hi, the table w names, with no
-// array of tables under headers left on from's way. blocked is why to has no place
-// there, for when from is set.
-func (r *renaming) among(w where, lo, hi int, blocked error) error {
+// among plans the rename among the statements lo to hi, which n parts of from name
+// the table of, with no array of tables under headers left on from's way. blocked
+// is why to has no place there, for when from is set.
+func (r *renaming) among(lo, hi, n int, blocked error) error {
 	d, from, to := r.d, r.from, r.to
 	sc := scene{src: -1, dst: -1, blocked: blocked}
 	var named []int // the statements at or under from
@@ -2008,6 +2022,7 @@ func (r *renaming) among(w where, lo, hi int, blocked error) error {
 			case s.header || r.c >= len(s.scope) && (beside || len(s.scope)+len(s.key) > len(from)):
 				// a header; a key under a header that is to's too, one that names from itself only in its table
 				r.respell(s.start, len(s.scope))
+				r.stays = append(r.stays, i)
 			default:
 				r.strike(i)
 				sc.moves = append(sc.moves, moved{stmt: i, key: slices.Concat(to, s.path()[len(from):])})
@@ -2030,7 +2045,7 @@ func (r *renaming) among(w where, lo, hi int, blocked error) error {
 		r.edits = append(r.edits, edit{d.stmts[sc.dst].start, d.stmts[sc.dst].start, sc.notes})
 	}
 	if len(sc.moves) > 0 {
-		r.groups = append(r.groups, moving{w, sc.moves})
+		r.groups = append(r.groups, moving{lo, hi, from[:n], sc.moves})
 	}
 	return nil
 }
@@ -2311,11 +2326,11 @@ func (r *renaming) held(idx []int, base Key) (keys []Key, texts [][]byte) {
 	return keys, texts
 }
 
-// write makes the plan the document. Its edits and cuts are written in one pass and
-// parsed; then each key that moves among the statements is put, a parse each.
+// write makes the plan the document. Its edits and cuts are written in one pass; the
+// keys that move among the statements are placed in that text, laid out with no
+// parse; and the result is parsed once.
 func (r *renaming) write() error {
-	d, was := r.d, *r.d
-	r.d = &was // what moves is read from the document as it was
+	d := r.d
 	for _, a := range r.above {
 		h := &d.stmts[a.over]
 		line := d.data[h.start:h.value[0]]
@@ -2351,42 +2366,15 @@ func (r *renaming) write() error {
 		out, at = append(append(out, d.data[at:e.from]...), e.text...), e.to
 	}
 	out = append(out, d.data[at:]...)
-	if err := d.replace(out); err != nil {
+	if len(r.groups) == 0 {
+		return d.replace(out)
+	}
+	mid, kept := r.laid(out)
+	if err := mid.splice(r.place(mid, kept)); err != nil {
 		return err
 	}
-	for _, g := range r.groups {
-		for k := range g.keys {
-			if err := r.put(d, g.w, &g.keys[k]); err != nil {
-				*d = was
-				return err
-			}
-		}
-	}
+	*d = *mid
 	return nil
-}
-
-// put writes m into d, the document the plan's edits left, where Set adds a key it
-// lacks: a statement's run's comments a blank line apart, as they were
-func (r *renaming) put(d *Document, w where, m *moved) error {
-	pl, err := d.find(w, m.key)
-	if err != nil {
-		return err
-	}
-	sp := pl.spot
-	pre, post, above, below := r.block(m, m.key[len(pl.scope):])
-	// A blank line keeps the run's comments the moved statement's, not a neighbor's
-	apart := d.apart(sp.at)
-	switch {
-	case !above:
-	case sp.head == "":
-		sp.head = apart.head
-	case sp.head != "\n":
-		sp.head += "\n"
-	}
-	if below && sp.foot == "" {
-		sp.foot = apart.foot
-	}
-	return d.splice([]*insertion{{spot: sp, lines: slices.Concat(pre, post)}})
 }
 
 // with is the bytes that go with the statement at i, which goes: its own comments and
@@ -2408,6 +2396,68 @@ func (r *renaming) with(i int) (from, to int) {
 	return from, to
 }
 
+// laid is the document as out writes it, the plan's edits made: the statements that
+// stay, each where it now stands, one renamed there under its new key, laid out
+// with no parse. kept is each statement's index among them.
+func (r *renaming) laid(out []byte) (mid *Document, kept []int) {
+	d := r.d
+	mid = &Document{data: out, foot: -1, stmts: make([]statement, 0, len(d.stmts))}
+	kept = make([]int, len(d.stmts)+1)
+	next, shift, stays := 0, 0, r.stays
+	now := func(at int) int { // where the byte at at stands in out
+		for ; next < len(r.edits) && r.edits[next].to <= at; next++ {
+			shift += len(r.edits[next].text) - (r.edits[next].to - r.edits[next].from)
+		}
+		return at + shift
+	}
+	for i := range d.stmts {
+		kept[i] = len(mid.stmts)
+		if r.gone != nil && r.gone[i] {
+			continue
+		}
+		s := d.stmts[i]
+		end := s.end // layout takes a statement by its tokens and reads on to its line's end
+		if d.data[end-1] == '\n' {
+			end--
+		}
+		if len(stays) > 0 && stays[0] == i {
+			s.key, stays = slices.Concat(r.to, s.path()[len(r.from):])[len(s.scope):], stays[1:]
+		}
+		if s.start = now(s.start); !s.header {
+			s.value = [2]int{now(s.value[0]), now(s.value[1])}
+		}
+		s.end = now(end)
+		mid.stmts = append(mid.stmts, s)
+	}
+	kept[len(d.stmts)] = len(mid.stmts)
+	mid.layout()
+	return mid, kept
+}
+
+// placed is lines Rename writes among the statements, in the insertion seat: a key
+// under scope through its line's end, or what follows one; next stands after it
+type placed struct {
+	text  []byte
+	next  *placed
+	scope Key
+	seat  int
+}
+
+// ref is a statement a key is placed after: one of the document's, 1 more than its
+// index, or one Rename has placed
+type ref struct {
+	stmt int
+	line *placed
+}
+
+// tail is where the next key of a table goes, as find reads the statements: after
+// the last key under its header, or the header; with no header, after the last key
+// written dotted through it
+type tail struct {
+	last, dotted ref
+	headed       bool
+}
+
 // block is the lines m brings among the statements, its key written as rel: pre
 // through the line that sets it, post its run's comments from under it; above and
 // below report it brings its run's comments from that side
@@ -2427,6 +2477,144 @@ func (r *renaming) block(m *moved, rel Key) (pre, post []byte, above, below bool
 		post = slices.Concat(post, []byte("\n"))
 	}
 	return pre, post, from < s.lead, to > s.end
+}
+
+// place gives each key that moves among the statements the place Set gives a key the
+// document lacks, each in turn as if those before it were written. mid is the
+// document less what went, kept the index in it of each statement.
+func (r *renaming) place(mid *Document, kept []int) []*insertion {
+	var (
+		ins   []*insertion
+		first []*placed // each insertion's lines
+	)
+	blank := func(text []byte) bool {
+		line, _, _ := bytes.Cut(text, []byte("\n"))
+		return len(bytes.TrimSpace(line)) == 0
+	}
+	for gi := range r.groups {
+		g := &r.groups[gi]
+		ix := paths{ids: make(map[edge]int), known: make([]known, 1)}
+		for _, m := range g.keys {
+			ix.of(m.key[:len(m.key)-1])
+		}
+		tails := make([]tail, len(ix.known))
+		tails[0].headed = true // a root key goes after root keys alone
+		last := -1             // the last statement of the table of an array
+		for i := kept[g.lo]; i < kept[g.hi]; i++ {
+			s := &mid.stmts[i]
+			var buf [8]string
+			p := s.pathIn(buf[:0])
+			if len(g.list) > 0 && p.under(g.list) {
+				last = i
+			}
+			for n, q := 0, 0; ; q++ {
+				switch t := &tails[n]; {
+				case s.header && q == len(p):
+					t.last, t.headed = ref{stmt: i + 1}, true
+				case s.header:
+				case q == len(s.scope):
+					t.last = ref{stmt: i + 1}
+				case q > len(s.scope) && q < len(p):
+					t.dotted = ref{stmt: i + 1}
+				}
+				if q == len(p) {
+					break
+				}
+				if n = ix.ids[edge{n, p[q]}]; n == 0 {
+					break
+				}
+			}
+		}
+		var table *insertion // the table placed last where the document had none
+		seats := map[int]int{}
+		for k := range g.keys {
+			m := &g.keys[k]
+			parent := m.key[:len(m.key)-1]
+			t := &tails[ix.of(parent)]
+			after := t.dotted
+			if t.headed {
+				after = t.last
+			}
+			scope, seat := parent, -1
+			switch {
+			case after.line != nil:
+				scope, seat = after.line.scope, after.line.seat
+			case after.stmt > 0:
+				s := &mid.stmts[after.stmt-1]
+				if !t.headed {
+					scope = s.scope
+				}
+				if seat = seats[after.stmt] - 1; seat < 0 {
+					seat, seats[after.stmt] = len(ins), len(ins)+1
+					ins, first = append(ins, &insertion{spot: spot{at: s.end, scope: scope}}), append(first, nil)
+				}
+			}
+			var sp spot
+			if seat < 0 {
+				sp = mid.lacking(parent, last)
+				if scope = sp.scope; sp.table && table != nil && table.at == sp.at {
+					// right after the table placed there, which hands it what it ends with
+					sp.head, sp.foot, table.foot = "\n["+parent.String()+"]\n", table.foot, ""
+				}
+			}
+			pre, post, above, below := r.block(m, m.key[len(scope):])
+			ln := &placed{text: pre, scope: scope, seat: seat}
+			if seat < 0 {
+				in := &insertion{spot: sp}
+				if ln.seat = len(ins); sp.table {
+					table = in
+				}
+				if above && sp.table { // a blank line under its header keeps the run's comments the statement's
+					in.head += "\n"
+				}
+				if len(post) > 0 {
+					ln.next = &placed{text: post, seat: ln.seat}
+				}
+				ins, first = append(ins, in), append(first, ln)
+				t.last, t.headed = ref{line: ln}, true
+				continue
+			}
+			follows := first[seat]
+			if after.line != nil {
+				follows = after.line.next
+			}
+			if above { // the line above it is a statement's
+				ln.text = slices.Concat([]byte("\n"), pre)
+			}
+			// a blank line under its run's comments, unless one follows: a table or a foot starts with one
+			if in := ins[seat]; below && (follows != nil && !blank(follows.text) ||
+				follows == nil && !in.table && in.foot == "" && mid.apart(in.at).foot != "") {
+				post = slices.Concat(post, []byte("\n"))
+			}
+			if ln.next = follows; len(post) > 0 {
+				ln.next = &placed{text: post, next: follows, seat: seat}
+			}
+			if after.line != nil {
+				after.line.next = ln
+			} else {
+				first[seat] = ln
+			}
+			// it is the last key of each table the one it follows was the last key of
+			if me := (ref{line: ln}); t.headed {
+				t.last = me
+			} else {
+				if o := &tails[ix.of(scope)]; o.last == after {
+					o.last = me
+				}
+				for q := len(scope) + 1; q <= len(parent); q++ {
+					if o := &tails[ix.of(parent[:q])]; o.dotted == after {
+						o.dotted = me
+					}
+				}
+			}
+		}
+	}
+	for i, in := range ins {
+		for l := first[i]; l != nil; l = l.next {
+			in.lines = append(in.lines, l.text...)
+		}
+	}
+	return ins
 }
 
 // commentsIn gives each the comments of data[r[0]:r[1]], which starts between tokens
@@ -2473,8 +2661,11 @@ func (d *Document) keySpan(at, a, b int) (span [2]int) {
 // line ends throughout: a document with CRLF ends, all or some, would else keep
 // both.
 func (d *Document) replace(data []byte) error {
-	if !bytes.Equal(data, d.data) {
-		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	if crlf := []byte("\r\n"); bytes.Equal(data, d.data) {
+	} else if bytes.Contains(data, crlf) {
+		data = bytes.ReplaceAll(data, crlf, []byte("\n"))
+	} else {
+		data = slices.Clip(data) // Bytes has no room an append would share
 	}
 	next, err := ParseDocument(data)
 	if err != nil {

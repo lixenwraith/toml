@@ -1014,9 +1014,9 @@ func TestLineOfATextParseRefuses(t *testing.T) {
 
 // TestRenameKeepsWhatAKeyHolds: a key renamed in its table changes its own text
 // alone, and a table every header and dotted key under it, where they stand; what
-// cannot stay goes as Delete takes it and comes where Set adds one, as written,
-// with every comment Delete took, above the statement where an inline table is at
-// one end; a key under an array so in each table that sets it.
+// cannot stay goes as Delete takes it and comes where Set adds one, each key in
+// turn, as written, with every comment Delete took, above the statement where an
+// inline table is at one end; a key under an array so in each table that sets it.
 func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 	for _, c := range []struct {
 		name, doc string
@@ -1089,12 +1089,27 @@ func TestRenameKeepsWhatAKeyHolds(t *testing.T) {
 		{"deeper in its inline table", "m = { a.b = 1, a.c = 0x2, e = {} } # m\n",
 			Key{"m", "a"}, Key{"m", "e", "into"},
 			"m = { e = { into.b = 1, into.c = 0x2 } } # m\n"},
+		{"each key in turn, where Set adds one", "[A]\nB.e = 1\nB.b.c = 2\n[A.B]\nb.x = 1\n\n[q]\n",
+			Key{"A", "B"}, Key{"q", "new"},
+			"[A]\n[q.new]\nb.x = 1\nb.c = 2\ne = 1\n\n[q]\n"},
+		{"its run, above the file's closing comments", "[p]\nk = 3\n\nold.x = 1\nold.y = 2\n# end of olds\n\n# closing\n",
+			Key{"p", "old"}, Key{"q", "new"},
+			"[p]\nk = 3\n\n[q.new]\nx = 1\ny = 2\n# end of olds\n\n# closing\n"},
+		{"each key after the one before it", "[A]\nB.b.c = 2\nB.b.d = 3\nB.e = 1\nB.f = 4\n[A.B]\nb.x = 1\n",
+			Key{"A", "B"}, Key{"q", "new"},
+			"[A]\n[q.new]\nb.x = 1\nb.c = 2\nb.d = 3\ne = 1\nf = 4\n"},
 		{"out of an inline table, the tables it leaves empty", "m = { a.b.c = 1, x = 2 }\n",
 			Key{"m", "a", "b", "c"}, Key{"k"},
 			"m = { x = 2, a = { b = {} } }\nk = 1\n"},
+		{"the keys of an inline table, a table each", "m = { a.x = 1, a.s.y = 2, a.z = 3, a.s.w = 4 }\n\n# end\n",
+			Key{"m", "a"}, Key{"n"},
+			"m = {}\n\n[n]\nx = 1\nz = 3\n\n[n.s]\ny = 2\nw = 4\n\n# end\n"},
 		{"a table under headers into an inline table", "n = { a = 1 } # n\n\n# about old\n[old] # h\n# about x\nx = 0x1 # x\n\n[old.sub]\ny = [\n  1, # one\n]\n[old.none]\n[old.none] # again\n# end\n\n[z]\nk = 1\n",
 			Key{"old"}, Key{"n", "t"},
 			"# about old\n# h\n# about x\n# x\n# again\n# end\nn = { a = 1, t.x = 0x1, t.sub.y = [\n  1, # one\n], t.none = {} } # n\n\n[z]\nk = 1\n"},
+		{"the tables a table of an array lacks", "[[h]]\n# m\nm = { a.x = 1, a.s.y = 2 }\n[[h]]\nm.a.x = 3 # x\n",
+			Key{"h", "m", "a"}, Key{"h", "n"},
+			"[[h]]\n# m\nm = {}\n\n[h.n]\nx = 1\n\n[h.n.s]\ny = 2\n\n[[h]]\nn.x = 3 # x\n"},
 		{"an array of tables into an inline table", "n = {}\n# first\n[[r]]\nx = 1\n[r.s]\ny = 2\n[[r.l]]\n[q]\n# second\n[[r]] # two\nz = 3\n",
 			Key{"r"}, Key{"n", "r"},
 			"# first\n# second\n# two\nn = { r = [{ x = 1, s.y = 2, l = [{}] }, { z = 3 }] }\n[q]\n"},
